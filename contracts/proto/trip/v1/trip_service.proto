@@ -2,13 +2,22 @@ syntax = "proto3";
 
 package tripgo.trip.v1;
 
-option go_package = "github.com/example/tripgo/gen/trip/v1;tripv1";
+option go_package = "github.com/Zuneve/template/internal/generated/trip/v1;tripv1";
 
 import "google/protobuf/timestamp.proto";
 
-// Заготовка контракта для лабораторной работы 4.
-// В отличие от push.proto и trip_events.proto, это ВАШ контракт:
-// его можно и нужно дополнять. Требования — tasks/04-grpc-and-events, §4.1.
+// Контракт сервиса поездок. В отличие от push.proto, это наш контракт.
+//
+// Правила изменения: номера полей не переиспользуем; удалённое поле
+// помечаем reserved (и номер, и имя); деньги — int64 в минимальных
+// единицах, как в HTTP-контракте.
+//
+// Ошибки (см. internal/grpc/trip):
+//   валидация            -> INVALID_ARGUMENT
+//   ErrTripNotFound      -> NOT_FOUND
+//   ErrTripCompleted     -> FAILED_PRECONDITION
+//   ErrDriverBusy        -> ALREADY_EXISTS
+//   прочее               -> INTERNAL
 service TripService {
   rpc CreateTrip(CreateTripRequest) returns (Trip);
   rpc GetTrip(GetTripRequest) returns (Trip);

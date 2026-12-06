@@ -16,6 +16,13 @@ const (
 	keyQueueSize     = "POSITION_QUEUE_SIZE"
 	keyPushURL       = "PUSH_HTTP_URL"
 	keyPushTimeout   = "PUSH_REQUEST_TIMEOUT"
+	keyPushGRPCAddr  = "PUSH_GRPC_ADDR"
+	keyGRPCAddr      = "GRPC_ADDR"
+	keyBrokers       = "BROKER_BROKERS"
+	keyEventsTopic   = "TRIP_EVENTS_TOPIC"
+	keyCommandsTopic = "TRIP_COMMANDS_TOPIC"
+	keyDLQTopic      = "TRIP_COMMANDS_DLQ_TOPIC"
+	keyGroup         = "CONSUMER_GROUP"
 )
 
 func validEnv() map[string]string {
@@ -35,6 +42,13 @@ func validEnv() map[string]string {
 		keyQueueSize:                 "100",
 		keyPushURL:                   "http://localhost:8090",
 		keyPushTimeout:               "1s",
+		keyPushGRPCAddr:              "localhost:9090",
+		keyGRPCAddr:                  ":9091",
+		keyBrokers:                   "localhost:9092",
+		keyEventsTopic:               "trip.events.v1",
+		keyCommandsTopic:             "trip.commands.v1",
+		keyDLQTopic:                  "trip.commands.v1.dlq",
+		keyGroup:                     "trip-service",
 	}
 }
 
@@ -61,7 +75,37 @@ func TestLoad_Valid(t *testing.T) {
 		Workers:       4,
 		QueueSize:     100,
 	}, cfg.Positions)
-	require.Equal(t, config.PushConfig{URL: "http://localhost:8090", RequestTimeout: time.Second}, cfg.Push)
+	require.Equal(t, config.PushConfig{
+		URL:            "http://localhost:8090",
+		GRPCAddr:       "localhost:9090",
+		Transport:      config.PushTransportGRPC,
+		RequestTimeout: time.Second,
+	}, cfg.Push)
+}
+
+func TestLoad_Lab4Settings(t *testing.T) {
+	cfg, err := load(t, map[string]string{keyBrokers: " a:1, b:2 ,,"})
+
+	require.NoError(t, err)
+	require.Equal(t, ":9091", cfg.GRPC.Addr)
+	require.Equal(t, config.BrokerConfig{
+		Brokers:          []string{"a:1", "b:2"},
+		EventsTopic:      "trip.events.v1",
+		CommandsTopic:    "trip.commands.v1",
+		CommandsDLQTopic: "trip.commands.v1.dlq",
+		ConsumerGroup:    "trip-service",
+	}, cfg.Broker)
+}
+
+func TestLoad_MissingLab4Settings(t *testing.T) {
+	for _, key := range []string{
+		keyGRPCAddr, keyPushGRPCAddr, keyBrokers, keyEventsTopic, keyCommandsTopic, keyDLQTopic, keyGroup,
+	} {
+		t.Run(key, func(t *testing.T) {
+			_, err := load(t, map[string]string{key: ""})
+			require.ErrorContains(t, err, key+" is required")
+		})
+	}
 }
 
 func TestLoad_InvalidLab3Settings(t *testing.T) {
@@ -97,4 +141,19 @@ func TestLoad_ReportsAllProblemsAtOnce(t *testing.T) {
 
 	require.ErrorContains(t, err, "POSITION_WORKERS must be positive")
 	require.ErrorContains(t, err, "POSITION_QUEUE_SIZE must be positive")
+}
+
+func TestLoad_PushTransport(t *testing.T) {
+	t.Run("http is accepted", func(t *testing.T) {
+		cfg, err := load(t, map[string]string{"PUSH_TRANSPORT": "http"})
+
+		require.NoError(t, err)
+		require.Equal(t, config.PushTransportHTTP, cfg.Push.Transport)
+	})
+
+	t.Run("unknown value is rejected", func(t *testing.T) {
+		_, err := load(t, map[string]string{"PUSH_TRANSPORT": "carrier-pigeon"})
+
+		require.ErrorContains(t, err, "PUSH_TRANSPORT must be")
+	})
 }

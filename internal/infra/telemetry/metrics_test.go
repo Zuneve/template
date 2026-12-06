@@ -213,3 +213,75 @@ func TestMetrics_ActiveTripsGauge(t *testing.T) {
 		require.Contains(t, names, "tripgo.trips.created")
 	})
 }
+
+func TestMetrics_RPCDuration(t *testing.T) {
+	m, reader := newMetrics(t)
+	ctx := context.Background()
+	const method = "/tripgo.trip.v1.TripService/GetTrip"
+
+	m.RPCServerFinished(ctx, method, 5, 20*time.Millisecond)
+	m.RPCClientFinished(ctx, "/tripgo.push.v1.PushService/SendPush", 14, 40*time.Millisecond)
+
+	metrics := collect(t, reader)
+
+	server := metrics["rpc.server.duration"].Data.(metricdata.Histogram[float64])
+	require.Len(t, server.DataPoints, 1)
+	require.Equal(t, uint64(1), server.DataPoints[0].Count)
+	got := map[string]string{}
+	for _, kv := range server.DataPoints[0].Attributes.ToSlice() {
+		got[string(kv.Key)] = kv.Value.String()
+	}
+	require.Equal(t, map[string]string{"rpc.method": method, "rpc.grpc.status_code": "5"}, got)
+
+	client := metrics["rpc.client.duration"].Data.(metricdata.Histogram[float64])
+	require.Len(t, client.DataPoints, 1)
+}
+
+func TestMetrics_Messaging(t *testing.T) {
+	m, reader := newMetrics(t)
+	ctx := context.Background()
+
+	m.MessagingPublishFinished(ctx, "trip.events.v1", 15*time.Millisecond)
+	m.EventPublished(ctx, "trip.completed", "ok")
+	m.EventPublished(ctx, "trip.completed", "error")
+	m.CommandConsumed(ctx, "duplicate")
+
+	metrics := collect(t, reader)
+
+	publish := metrics["messaging.publish.duration"].Data.(metricdata.Histogram[float64])
+	require.Len(t, publish.DataPoints, 1)
+	require.Equal(t, map[string]string{"messaging.destination.name": "trip.events.v1"},
+		attrs(publish.DataPoints[0].Attributes))
+
+	events := metrics["tripgo.events.published"].Data.(metricdata.Sum[int64])
+	require.Len(t, events.DataPoints, 2, "ok and error are separate series")
+
+	commands := metrics["tripgo.commands.consumed"].Data.(metricdata.Sum[int64])
+	require.Len(t, commands.DataPoints, 1)
+	require.Equal(t, map[string]string{"result": "duplicate"}, attrs(commands.DataPoints[0].Attributes))
+}
+
+func TestMetrics_ConsumerLag(t *testing.T) {
+	m, reader := newMetrics(t)
+
+	require.NoError(t, m.ObserveConsumerLag(func(context.Context) (int64, error) { return 42, nil }))
+	gauge := collect(t, reader)["tripgo.consumer.lag"].Data.(metricdata.Gauge[int64])
+	require.Len(t, gauge.DataPoints, 1)
+	require.Equal(t, int64(42), gauge.DataPoints[0].Value)
+}
+
+func TestMetrics_ConsumerLagError_SkipsObservation(t *testing.T) {
+	m, reader := newMetrics(t)
+
+	require.NoError(t, m.ObserveConsumerLag(func(context.Context) (int64, error) { return 0, errors.New("broker down") }))
+
+	var rm metricdata.ResourceMetrics
+	_ = reader.Collect(context.Background(), &rm) // the callback error is reported by the SDK
+	for _, scope := range rm.ScopeMetrics {
+		for _, mt := range scope.Metrics {
+			if mt.Name == "tripgo.consumer.lag" {
+				require.Empty(t, mt.Data.(metricdata.Gauge[int64]).DataPoints, "no point instead of a fake zero")
+			}
+		}
+	}
+}

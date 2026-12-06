@@ -58,7 +58,13 @@ linters:
             - pkg: go.opentelemetry.io/otel
               desc: домен не знает про телеметрию
             - pkg: github.com/Zuneve/template/internal/generated
-              desc: домен не знает про сгенерированный API-слой (пакет api)
+              desc: домен не знает про сгенерированный API-слой (пакет api и protobuf)
+            - pkg: google.golang.org/grpc
+              desc: домен не знает про gRPC
+            - pkg: google.golang.org/protobuf
+              desc: домен не знает про protobuf
+            - pkg: github.com/segmentio/kafka-go
+              desc: домен не знает про брокер
         usecase:
           files:
             - "**/internal/usecase/**"
@@ -72,7 +78,24 @@ linters:
             - pkg: github.com/Masterminds/squirrel
               desc: usecase не строит SQL
             - pkg: github.com/Zuneve/template/internal/generated
-              desc: usecase не знает про сгенерированный API-слой (пакет api)
+              desc: usecase не знает про сгенерированный слой (пакет api и protobuf-типы)
+            - pkg: google.golang.org/grpc
+              desc: usecase не знает про gRPC
+            - pkg: google.golang.org/protobuf
+              desc: usecase не знает про protobuf
+            - pkg: github.com/segmentio/kafka-go
+              desc: usecase не знает про брокер, события он отдаёт через свой интерфейс
+            - pkg: github.com/Zuneve/template/internal/infra/kafka
+              desc: usecase не знает про клиент брокера
+        grpc:
+          files:
+            - "**/internal/grpc/**"
+            - "!$test"
+          deny:
+            - pkg: github.com/Zuneve/template/internal/repository
+              desc: транспорт ходит в данные только через usecase
+            - pkg: github.com/Zuneve/template/internal/infra
+              desc: транспорт не знает про инфраструктуру, зависимости приходят из container
         http:
           files:
             - "**/internal/http/**"

@@ -15,6 +15,7 @@ const (
 	meterName = "github.com/Zuneve/template"
 
 	activeTripsTimeout = 3 * time.Second
+	lagTimeout         = 3 * time.Second
 )
 
 // DurationBuckets are histogram boundaries in seconds. The SDK defaults are
@@ -35,6 +36,13 @@ type Metrics struct {
 	staleChecks      metric.Int64Counter
 	positionRequests metric.Int64Counter
 	requestDuration  metric.Float64Histogram
+
+	rpcServerDuration metric.Float64Histogram
+	rpcClientDuration metric.Float64Histogram
+
+	publishDuration  metric.Float64Histogram
+	eventsPublished  metric.Int64Counter
+	commandsConsumed metric.Int64Counter
 }
 
 func NewMetrics(provider metric.MeterProvider) (*Metrics, error) {
@@ -106,6 +114,49 @@ func NewMetrics(provider metric.MeterProvider) (*Metrics, error) {
 		return nil, fmt.Errorf("create tripgo.position_requests.duration: %w", err)
 	}
 
+	rpcServerDuration, err := meter.Float64Histogram("rpc.server.duration",
+		metric.WithUnit("s"),
+		metric.WithDescription("Duration of incoming gRPC calls."),
+		metric.WithExplicitBucketBoundaries(DurationBuckets...),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create rpc.server.duration: %w", err)
+	}
+
+	rpcClientDuration, err := meter.Float64Histogram("rpc.client.duration",
+		metric.WithUnit("s"),
+		metric.WithDescription("Duration of outgoing gRPC calls."),
+		metric.WithExplicitBucketBoundaries(DurationBuckets...),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create rpc.client.duration: %w", err)
+	}
+
+	publishDuration, err := meter.Float64Histogram("messaging.publish.duration",
+		metric.WithUnit("s"),
+		metric.WithDescription("Duration of publishing a message to a topic."),
+		metric.WithExplicitBucketBoundaries(DurationBuckets...),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create messaging.publish.duration: %w", err)
+	}
+
+	eventsPublished, err := meter.Int64Counter("tripgo.events.published",
+		metric.WithUnit("{event}"),
+		metric.WithDescription("Events published to the broker; result=error means the event is lost."),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create tripgo.events.published: %w", err)
+	}
+
+	commandsConsumed, err := meter.Int64Counter("tripgo.commands.consumed",
+		metric.WithUnit("{command}"),
+		metric.WithDescription("How the handling of a command ended: ok, duplicate or dlq."),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create tripgo.commands.consumed: %w", err)
+	}
+
 	return &Metrics{
 		meter:          meter,
 		requestTime:    requestTime,
@@ -117,6 +168,13 @@ func NewMetrics(provider metric.MeterProvider) (*Metrics, error) {
 		staleChecks:      staleChecks,
 		positionRequests: positionRequests,
 		requestDuration:  requestDuration,
+
+		rpcServerDuration: rpcServerDuration,
+		rpcClientDuration: rpcClientDuration,
+
+		publishDuration:  publishDuration,
+		eventsPublished:  eventsPublished,
+		commandsConsumed: commandsConsumed,
 	}, nil
 }
 
@@ -132,6 +190,65 @@ func (m *Metrics) RequestFinished(ctx context.Context, method, route string, sta
 
 	attrs := append(requestAttrs(method, route), semconv.HTTPResponseStatusCode(status))
 	m.requestTime.Record(ctx, duration.Seconds(), metric.WithAttributes(attrs...))
+}
+
+// RPCServerFinished records one incoming gRPC call. method is the full method
+// name ("/tripgo.trip.v1.TripService/GetTrip"), code the numeric gRPC status.
+func (m *Metrics) RPCServerFinished(ctx context.Context, method string, code int, duration time.Duration) {
+	m.rpcServerDuration.Record(ctx, duration.Seconds(), metric.WithAttributes(rpcAttrs(method, code)...))
+}
+
+// RPCClientFinished records one outgoing gRPC call, same labels as the server side.
+func (m *Metrics) RPCClientFinished(ctx context.Context, method string, code int, duration time.Duration) {
+	m.rpcClientDuration.Record(ctx, duration.Seconds(), metric.WithAttributes(rpcAttrs(method, code)...))
+}
+
+// MessagingPublishFinished records how long one publish to topic took, whether
+// it succeeded or not.
+func (m *Metrics) MessagingPublishFinished(ctx context.Context, topic string, duration time.Duration) {
+	m.publishDuration.Record(ctx, duration.Seconds(),
+		metric.WithAttributes(attribute.String("messaging.destination.name", topic)))
+}
+
+// EventPublished counts a business event: result is "ok" or "error". An error
+// means the event is lost.
+func (m *Metrics) EventPublished(ctx context.Context, eventType, result string) {
+	m.eventsPublished.Add(ctx, 1, metric.WithAttributes(
+		attribute.String("event_type", eventType),
+		attribute.String("result", result),
+	))
+}
+
+// CommandConsumed counts how the handling of a command ended: result is "ok",
+// "duplicate" or "dlq".
+func (m *Metrics) CommandConsumed(ctx context.Context, result string) {
+	m.commandsConsumed.Add(ctx, 1, metric.WithAttributes(attribute.String("result", result)))
+}
+
+// ObserveConsumerLag registers the tripgo.consumer.lag gauge. The value is
+// read from the broker at collection time: it is the messages of the topic the
+// group has not committed yet. A failed read skips the observation instead of
+// reporting a misleading zero.
+func (m *Metrics) ObserveConsumerLag(lag func(ctx context.Context) (int64, error)) error {
+	_, err := m.meter.Int64ObservableGauge("tripgo.consumer.lag",
+		metric.WithUnit("{message}"),
+		metric.WithDescription("Messages in the topic that the consumer group has not processed yet."),
+		metric.WithInt64Callback(func(ctx context.Context, o metric.Int64Observer) error {
+			ctx, cancel := context.WithTimeout(ctx, lagTimeout)
+			defer cancel()
+
+			n, err := lag(ctx)
+			if err != nil {
+				return fmt.Errorf("read consumer lag: %w", err)
+			}
+			o.Observe(n)
+			return nil
+		}),
+	)
+	if err != nil {
+		return fmt.Errorf("create tripgo.consumer.lag: %w", err)
+	}
+	return nil
 }
 
 func (m *Metrics) TripCreated(ctx context.Context) {
@@ -215,6 +332,13 @@ func (m *Metrics) ObserveActiveTrips(count func(ctx context.Context) (int64, err
 		return fmt.Errorf("create tripgo.trips.active: %w", err)
 	}
 	return nil
+}
+
+func rpcAttrs(method string, code int) []attribute.KeyValue {
+	return []attribute.KeyValue{
+		attribute.String("rpc.method", method),
+		attribute.Int("rpc.grpc.status_code", code),
+	}
 }
 
 func requestAttrs(method, route string) []attribute.KeyValue {
