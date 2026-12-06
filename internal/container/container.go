@@ -9,10 +9,19 @@ import (
 	"log/slog"
 	"net/http"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Zuneve/template/internal/config"
+	"github.com/Zuneve/template/internal/consumer/tripcommands"
 	"github.com/Zuneve/template/internal/gateway/push"
+	"github.com/Zuneve/template/internal/gateway/pushgrpc"
+	grpcserver "github.com/Zuneve/template/internal/grpc/server"
+	creategrpc "github.com/Zuneve/template/internal/grpc/trip/create"
+	finishgrpc "github.com/Zuneve/template/internal/grpc/trip/finish"
+	getgrpc "github.com/Zuneve/template/internal/grpc/trip/get"
+	listpositionsgrpc "github.com/Zuneve/template/internal/grpc/trip/listpositions"
+	savepositiongrpc "github.com/Zuneve/template/internal/grpc/trip/saveposition"
 	healthhandler "github.com/Zuneve/template/internal/http/health"
 	"github.com/Zuneve/template/internal/http/server"
 	createhandler "github.com/Zuneve/template/internal/http/trip/create"
@@ -20,12 +29,16 @@ import (
 	gethandler "github.com/Zuneve/template/internal/http/trip/get"
 	listpositionshandler "github.com/Zuneve/template/internal/http/trip/listpositions"
 	savepositionhandler "github.com/Zuneve/template/internal/http/trip/saveposition"
+	"github.com/Zuneve/template/internal/infra/kafka"
 	"github.com/Zuneve/template/internal/infra/postgres"
 	"github.com/Zuneve/template/internal/infra/postgres/transaction"
 	"github.com/Zuneve/template/internal/infra/telemetry"
+	"github.com/Zuneve/template/internal/producer/tripevents"
+	commandrepo "github.com/Zuneve/template/internal/repository/command"
 	idempotencyrepo "github.com/Zuneve/template/internal/repository/idempotency"
 	triprepo "github.com/Zuneve/template/internal/repository/trip"
 	createusecase "github.com/Zuneve/template/internal/usecase/trip/create"
+	createfromcommandusecase "github.com/Zuneve/template/internal/usecase/trip/createfromcommand"
 	finishusecase "github.com/Zuneve/template/internal/usecase/trip/finish"
 	getusecase "github.com/Zuneve/template/internal/usecase/trip/get"
 	listpositionsusecase "github.com/Zuneve/template/internal/usecase/trip/listpositions"
@@ -33,15 +46,35 @@ import (
 	workerpositions "github.com/Zuneve/template/internal/worker/positions"
 )
 
+// pushGateway is what the container needs from either Push Service client:
+// the worker pool uses RequestPosition, shutdown uses Close.
+type pushGateway interface {
+	RequestPosition(ctx context.Context, driverID, tripID uuid.UUID) error
+	Close()
+}
+
 type Container struct {
 	pool       *pgxpool.Pool
-	pushClient *push.Client
+	pushClient pushGateway
+	logger     *slog.Logger
 	router     http.Handler
+	grpc       *grpcserver.Server
 
 	scanner *workerpositions.Scanner
 	workers *workerpositions.Pool
 	started bool
+
+	producer *kafka.Producer
+	lag      *kafka.LagReader
+	consumer *kafka.Consumer
+
+	stopConsumer context.CancelFunc
+	consumerDone chan struct{}
 }
+
+// commandsConcurrency caps how many commands are handled at the same time.
+// The topic has three partitions, so more would never be used.
+const commandsConcurrency = 3
 
 // New opens the database and builds the HTTP handler and the background
 // components (they do not run until StartBackground). The caller owns the
@@ -57,7 +90,7 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger, tel *telem
 		return nil, fmt.Errorf("open postgres: %w", err)
 	}
 
-	pushClient, err := push.New(cfg.Push.URL, cfg.Push.RequestTimeout, tel.TracerProvider(), tel.Propagator())
+	pushClient, err := newPushGateway(cfg.Push, metrics, tel)
 	if err != nil {
 		pool.Close()
 		return nil, fmt.Errorf("create push client: %w", err)
@@ -67,9 +100,19 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger, tel *telem
 	idempotency := idempotencyrepo.New(pool)
 	txManager := transaction.NewManager(pool)
 
+	producer := kafka.NewProducer(cfg.Broker.Brokers, metrics, tel.TracerProvider(), tel.Propagator())
+	lagReader := kafka.NewLagReader(cfg.Broker.Brokers, cfg.Broker.CommandsTopic, cfg.Broker.ConsumerGroup)
+
 	closeResources := func() {
+		_ = producer.Close()
+		lagReader.Close()
 		pushClient.Close()
 		pool.Close()
+	}
+
+	if err := metrics.ObserveConsumerLag(lagReader.Lag); err != nil {
+		closeResources()
+		return nil, fmt.Errorf("observe consumer lag: %w", err)
 	}
 
 	if err := metrics.ObserveActiveTrips(trips.CountActive); err != nil {
@@ -104,7 +147,18 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger, tel *telem
 
 	create := createusecase.New(trips, trips, idempotency, txManager, metrics, logger)
 	get := getusecase.New(trips)
-	finish := finishusecase.New(trips, trips, txManager, metrics, logger)
+	events := tripevents.New(producer, cfg.Broker.EventsTopic, metrics)
+	finish := finishusecase.New(trips, trips, txManager, metrics, events, logger)
+	createFromCommand := createfromcommandusecase.New(
+		trips, trips, commandrepo.New(pool), txManager, metrics, logger,
+	)
+	commands := tripcommands.New(createFromCommand, producer, cfg.Broker.CommandsDLQTopic, metrics, logger)
+	consumer := kafka.NewConsumer(kafka.ConsumerConfig{
+		Brokers:     cfg.Broker.Brokers,
+		Topic:       cfg.Broker.CommandsTopic,
+		GroupID:     cfg.Broker.ConsumerGroup,
+		Concurrency: commandsConcurrency,
+	}, commands.Handle, logger, tel.TracerProvider(), tel.Propagator())
 	savePosition := savepositionusecase.New(trips, trips, txManager, metrics, queue)
 	listPositions := listpositionsusecase.New(trips, trips)
 
@@ -124,13 +178,41 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger, tel *telem
 		},
 	)
 
+	grpcServer := grpcserver.New(
+		grpcserver.Deps{
+			Logger:         logger,
+			TracerProvider: tel.TracerProvider(),
+			Propagator:     tel.Propagator(),
+			Metrics:        metrics,
+		},
+		creategrpc.New(create, logger),
+		getgrpc.New(get, logger),
+		finishgrpc.New(finish, logger),
+		savepositiongrpc.New(savePosition, logger),
+		listpositionsgrpc.New(listPositions, logger),
+	)
+
 	return &Container{
 		pool:       pool,
 		pushClient: pushClient,
 		router:     router,
+		grpc:       grpcServer,
 		scanner:    scanner,
 		workers:    workers,
+		logger:     logger,
+		producer:   producer,
+		lag:        lagReader,
+		consumer:   consumer,
 	}, nil
+}
+
+// newPushGateway picks the Push Service client by PUSH_TRANSPORT. This is the
+// only place that knows there are two of them.
+func newPushGateway(cfg config.PushConfig, metrics *telemetry.Metrics, tel *telemetry.Provider) (pushGateway, error) {
+	if cfg.Transport == config.PushTransportHTTP {
+		return push.New(cfg.URL, cfg.RequestTimeout, tel.TracerProvider(), tel.Propagator())
+	}
+	return pushgrpc.New(cfg.GRPCAddr, cfg.RequestTimeout, metrics, tel.TracerProvider(), tel.Propagator())
 }
 
 const workerTracerName = "github.com/Zuneve/template/internal/worker/positions"
@@ -139,13 +221,31 @@ func (c *Container) Handler() http.Handler {
 	return c.router
 }
 
-// StartBackground launches the stale-trip scanner and the push workers. ctx is
+// GRPCServer returns the gRPC transport. It runs over the same usecases as the
+// HTTP handler.
+func (c *Container) GRPCServer() *grpcserver.Server {
+	return c.grpc
+}
+
+// StartBackground launches the stale-trip scanner, the push workers and the
+// command consumer. ctx is
 // their whole lifetime: do not pass a context that a shutdown signal cancels,
 // or they would die before the HTTP server has finished its requests. Stop
 // them with StopBackground.
 func (c *Container) StartBackground(ctx context.Context) {
 	c.workers.Start(ctx)
 	c.scanner.Start(ctx)
+
+	consumerCtx, stop := context.WithCancel(ctx)
+	c.stopConsumer = stop
+	c.consumerDone = make(chan struct{})
+	go func() {
+		defer close(c.consumerDone)
+		// Run returns after the stop, once the message in hand is finished.
+		if err := c.consumer.Run(consumerCtx); err != nil {
+			c.logger.ErrorContext(consumerCtx, "command consumer stopped with an error", slog.Any("error", err))
+		}
+	}()
 	c.started = true
 }
 
@@ -158,14 +258,27 @@ func (c *Container) StopBackground(ctx context.Context) error {
 	}
 	c.started = false
 
+	// The consumer goes first: it creates trips and writes to the DLQ, and
+	// nothing may use the database or the producer after they are closed.
+	c.stopConsumer()
+	var consumerErr error
+	select {
+	case <-c.consumerDone:
+	case <-ctx.Done():
+		consumerErr = fmt.Errorf("stop command consumer: %w", ctx.Err())
+	}
+
 	scannerErr := c.scanner.Stop(ctx)
 	workersErr := c.workers.Shutdown(ctx)
-	return errors.Join(scannerErr, workersErr)
+	return errors.Join(consumerErr, scannerErr, workersErr)
 }
 
-// Close releases the HTTP client and the database pool. Call it last, after
+// Close releases the Push Service client, the broker connections and the
+// database pool. Call it last, after
 // StopBackground: workers still use both.
 func (c *Container) Close() {
+	_ = c.producer.Close()
+	c.lag.Close()
 	c.pushClient.Close()
 	c.pool.Close()
 }

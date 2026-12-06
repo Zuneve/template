@@ -16,6 +16,7 @@ type Usecase struct {
 	history historyRepository
 	tx      txManager
 	metrics tripMetrics
+	events  eventPublisher
 	logger  *slog.Logger
 }
 
@@ -24,6 +25,7 @@ func New(
 	history historyRepository,
 	tx txManager,
 	metrics tripMetrics,
+	events eventPublisher,
 	logger *slog.Logger,
 ) *Usecase {
 	return &Usecase{
@@ -31,6 +33,7 @@ func New(
 		history: history,
 		tx:      tx,
 		metrics: metrics,
+		events:  events,
 		logger:  logger,
 	}
 }
@@ -70,5 +73,16 @@ func (u *Usecase) Execute(ctx context.Context, id uuid.UUID) (domain.Trip, error
 
 	u.metrics.TripCompleted(ctx)
 	u.logger.InfoContext(ctx, "trip completed", slog.String("trip_id", trip.ID.String()))
+
+	// The trip is completed and committed. A failed publish does not undo it
+	// and does not fail the call: the error is logged and counted by the
+	// publisher, and the event is lost (see the README, "Where an event can
+	// be lost").
+	if err := u.events.TripCompleted(ctx, trip); err != nil {
+		u.logger.ErrorContext(ctx, "publish trip completed event failed, the event is lost",
+			slog.String("trip_id", trip.ID.String()),
+			slog.Any("error", err),
+		)
+	}
 	return trip, nil
 }

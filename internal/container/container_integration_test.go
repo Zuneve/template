@@ -7,12 +7,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	kafkago "github.com/segmentio/kafka-go"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 
@@ -73,11 +75,73 @@ func (f *fakePush) driver(tripID uuid.UUID) string {
 	return f.drivers[tripID.String()]
 }
 
-func startContainer(t *testing.T, pushURL string) *container.Container {
+// testBroker is a set of fresh topics for one test: the container must neither
+// read the real command topic (it would replay old messages) nor join the
+// real consumer group.
+type testBroker struct {
+	brokers  []string
+	commands string
+	dlq      string
+	events   string
+	group    string
+}
+
+func newTestBroker(t *testing.T) testBroker {
 	t.Helper()
 
+	addrs := os.Getenv("BROKER_BROKERS")
+	require.NotEmpty(t, addrs, "BROKER_BROKERS is not set: start the environment with `tripgoctl environment start`")
+
+	suffix := uuid.NewString()
+	b := testBroker{
+		brokers:  strings.Split(addrs, ","),
+		commands: "test.commands." + suffix,
+		dlq:      "test.commands.dlq." + suffix,
+		events:   "test.events." + suffix,
+		group:    "test-group-" + suffix,
+	}
+
+	transport := &kafkago.Transport{}
+	client := &kafkago.Client{Addr: kafkago.TCP(b.brokers...), Transport: transport}
+	topics := []string{b.commands, b.dlq, b.events}
+	configs := make([]kafkago.TopicConfig, 0, len(topics))
+	for _, name := range topics {
+		configs = append(configs, kafkago.TopicConfig{Topic: name, NumPartitions: 1, ReplicationFactor: 1})
+	}
+	resp, err := client.CreateTopics(t.Context(), &kafkago.CreateTopicsRequest{Topics: configs})
+	require.NoError(t, err)
+	for _, name := range topics {
+		require.NoError(t, resp.Errors[name])
+	}
+	t.Cleanup(func() {
+		_, _ = client.DeleteTopics(context.Background(), &kafkago.DeleteTopicsRequest{Topics: topics})
+		transport.CloseIdleConnections()
+	})
+	return b
+}
+
+func (b testBroker) env(t *testing.T) {
+	t.Helper()
+
+	t.Setenv("TRIP_COMMANDS_TOPIC", b.commands)
+	t.Setenv("TRIP_COMMANDS_DLQ_TOPIC", b.dlq)
+	t.Setenv("TRIP_EVENTS_TOPIC", b.events)
+	t.Setenv("CONSUMER_GROUP", b.group)
+}
+
+func startContainer(t *testing.T, pushURL string) *container.Container {
+	t.Helper()
+	return startContainerOn(t, pushURL, newTestBroker(t))
+}
+
+func startContainerOn(t *testing.T, pushURL string, b testBroker) *container.Container {
+	t.Helper()
+
+	b.env(t)
 	t.Setenv("POSITION_CHECK_INTERVAL", checkEvery.String())
 	t.Setenv("POSITION_STALE_AFTER", staleHorizon.String())
+	// The fake Push Service speaks HTTP, so the HTTP client is picked explicitly.
+	t.Setenv("PUSH_TRANSPORT", "http")
 	t.Setenv("PUSH_HTTP_URL", pushURL)
 	cfg, err := config.Load()
 	require.NoError(t, err)
@@ -174,4 +238,186 @@ func TestBackground_ShutdownLeavesNoGoroutines(t *testing.T) {
 
 	push.Close()
 	goleak.VerifyNone(t, before)
+}
+
+// publish puts one message into a topic, the way a person does it in Redpanda Console.
+func publish(t *testing.T, b testBroker, topic, key, value string) {
+	t.Helper()
+
+	transport := &kafkago.Transport{}
+	w := &kafkago.Writer{
+		Addr: kafkago.TCP(b.brokers...), Topic: topic, Transport: transport,
+		Balancer: &kafkago.Hash{}, BatchTimeout: time.Millisecond, RequiredAcks: kafkago.RequireAll,
+	}
+	defer transport.CloseIdleConnections()
+	defer func() { require.NoError(t, w.Close()) }()
+
+	require.NoError(t, w.WriteMessages(t.Context(), kafkago.Message{Key: []byte(key), Value: []byte(value)}))
+}
+
+// readFrom reads the n-th (from 0) message of a one-partition topic.
+func readFrom(t *testing.T, b testBroker, topic string, n int) kafkago.Message {
+	t.Helper()
+
+	r := kafkago.NewReader(kafkago.ReaderConfig{
+		Brokers: b.brokers, Topic: topic, Partition: 0, MinBytes: 1, MaxBytes: 1 << 20, MaxWait: 100 * time.Millisecond,
+	})
+	defer func() { require.NoError(t, r.Close()) }()
+	require.NoError(t, r.SetOffset(int64(n)))
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	m, err := r.ReadMessage(ctx)
+	require.NoError(t, err, "no message #%d in %s", n, topic)
+	return m
+}
+
+func headersOf(m kafkago.Message) map[string]string {
+	out := map[string]string{}
+	for _, h := range m.Headers {
+		out[h.Key] = string(h.Value)
+	}
+	return out
+}
+
+func commandBody(commandID, driverID uuid.UUID) string {
+	return `{"command_id":"` + commandID.String() + `","user_id":"` + uuid.NewString() + `","driver_id":"` + driverID.String() +
+		`","start_point":{"latitude":59.9,"longitude":30.3},"end_point":{"latitude":59.8,"longitude":30.4},"price":1450,` +
+		`"issued_at":"2026-08-24T12:00:00Z"}`
+}
+
+func tripsOf(t *testing.T, driverID uuid.UUID) []uuid.UUID {
+	t.Helper()
+
+	rows, err := testutil.Pool(t).Query(context.Background(), `SELECT id FROM trips WHERE driver_id = $1`, driverID)
+	require.NoError(t, err)
+	defer rows.Close()
+	var ids []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		require.NoError(t, rows.Scan(&id))
+		ids = append(ids, id)
+	}
+	require.NoError(t, rows.Err())
+	return ids
+}
+
+func cleanupCommand(t *testing.T, commandID, driverID uuid.UUID) {
+	t.Helper()
+
+	t.Cleanup(func() {
+		pool := testutil.Pool(t)
+		ids := tripsOf(t, driverID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM processed_commands WHERE command_id = $1`, commandID)
+		testutil.CleanupTrips(t, pool, ids...)
+	})
+}
+
+func TestConsumer_CommandInRealTopicCreatesTripOnce(t *testing.T) {
+	push := newFakePush(t)
+	b := newTestBroker(t)
+	startContainerOn(t, push.URL, b)
+	commandID, driverID := uuid.New(), uuid.New()
+	cleanupCommand(t, commandID, driverID)
+
+	publish(t, b, b.commands, driverID.String(), commandBody(commandID, driverID))
+	require.Eventually(t, func() bool { return len(tripsOf(t, driverID)) == 1 }, 30*time.Second, 100*time.Millisecond,
+		"a valid command must create a trip")
+
+	// The same command again, then a marker command: when the marker is
+	// handled the repeat before it has certainly been handled too.
+	publish(t, b, b.commands, driverID.String(), commandBody(commandID, driverID))
+	markerCommand, markerDriver := uuid.New(), uuid.New()
+	cleanupCommand(t, markerCommand, markerDriver)
+	publish(t, b, b.commands, markerDriver.String(), commandBody(markerCommand, markerDriver))
+	require.Eventually(t, func() bool { return len(tripsOf(t, markerDriver)) == 1 }, 30*time.Second, 100*time.Millisecond)
+
+	require.Len(t, tripsOf(t, driverID), 1, "the repeat must not create a second trip")
+	// The repeat is not an error: nothing reached the DLQ.
+	r := kafkago.NewReader(kafkago.ReaderConfig{Brokers: b.brokers, Topic: b.dlq, Partition: 0, MaxWait: 200 * time.Millisecond})
+	defer func() { require.NoError(t, r.Close()) }()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	_, err := r.ReadMessage(ctx)
+	require.ErrorIs(t, err, context.DeadlineExceeded, "the DLQ must stay empty")
+}
+
+func TestConsumer_BrokenMessageGoesToDLQAndDoesNotBlockThePartition(t *testing.T) {
+	push := newFakePush(t)
+	b := newTestBroker(t)
+	startContainerOn(t, push.URL, b)
+	commandID, driverID := uuid.New(), uuid.New()
+	cleanupCommand(t, commandID, driverID)
+
+	publish(t, b, b.commands, "same-key", `{"this is": not json`)
+	publish(t, b, b.commands, "same-key", commandBody(commandID, driverID))
+
+	dead := readFrom(t, b, b.dlq, 0)
+	headers := headersOf(dead)
+	require.Equal(t, `{"this is": not json`, string(dead.Value), "the message goes as it came")
+	require.Equal(t, "same-key", string(dead.Key))
+	require.Equal(t, "invalid_message", headers["dlq.reason"])
+	require.NotEmpty(t, headers["dlq.error"])
+	require.Equal(t, b.commands, headers["dlq.original_topic"])
+	require.Equal(t, "0", headers["dlq.original_partition"])
+	require.Equal(t, "0", headers["dlq.original_offset"])
+	require.NotEmpty(t, headers["dlq.occurred_at"])
+
+	require.Eventually(t, func() bool { return len(tripsOf(t, driverID)) == 1 }, 30*time.Second, 100*time.Millisecond,
+		"the valid command behind the broken one must still be handled")
+}
+
+func TestConsumer_BusyDriverIsAConflictAndGoesToDLQ(t *testing.T) {
+	push := newFakePush(t)
+	b := newTestBroker(t)
+	startContainerOn(t, push.URL, b)
+	firstCommand, secondCommand, driverID := uuid.New(), uuid.New(), uuid.New()
+	cleanupCommand(t, firstCommand, driverID)
+	cleanupCommand(t, secondCommand, driverID)
+
+	publish(t, b, b.commands, driverID.String(), commandBody(firstCommand, driverID))
+	publish(t, b, b.commands, driverID.String(), commandBody(secondCommand, driverID))
+
+	dead := readFrom(t, b, b.dlq, 0)
+	require.Equal(t, "driver_busy", headersOf(dead)["dlq.reason"], "a new command for a busy driver is a conflict")
+	require.Len(t, tripsOf(t, driverID), 1)
+}
+
+func TestProducer_FinishedTripPublishesEvent(t *testing.T) {
+	push := newFakePush(t)
+	b := newTestBroker(t)
+	app := startContainerOn(t, push.URL, b)
+	driverID := uuid.New()
+	var tripID uuid.UUID
+	t.Cleanup(func() { testutil.CleanupTrips(t, testutil.Pool(t), tripID) })
+
+	create := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/trips", strings.NewReader(
+		`{"user_id":"`+uuid.NewString()+`","driver_id":"`+driverID.String()+
+			`","start_point":{"latitude":1,"longitude":2},"end_point":{"latitude":3,"longitude":4},"price":700}`,
+	))
+	req.Header.Set("Content-Type", "application/json")
+	app.Handler().ServeHTTP(create, req)
+	require.Equal(t, http.StatusCreated, create.Code, create.Body.String())
+	var created struct {
+		ID uuid.UUID `json:"id"`
+	}
+	require.NoError(t, json.Unmarshal(create.Body.Bytes(), &created))
+	tripID = created.ID
+
+	finish := httptest.NewRecorder()
+	app.Handler().ServeHTTP(finish, httptest.NewRequest(http.MethodPost, "/api/v1/trips/"+tripID.String()+"/finish", nil))
+	require.Equal(t, http.StatusOK, finish.Code, finish.Body.String())
+
+	m := readFrom(t, b, b.events, 0)
+	headers := headersOf(m)
+	require.Equal(t, tripID.String(), string(m.Key))
+	require.Equal(t, "trip.completed", headers["event_type"])
+	require.Equal(t, "application/json", headers["content-type"])
+	var body map[string]any
+	require.NoError(t, json.Unmarshal(m.Value, &body))
+	require.Equal(t, headers["event_id"], body["event_id"])
+	require.Equal(t, tripID.String(), body["trip_id"])
+	require.Equal(t, driverID.String(), body["driver_id"])
+	require.InDelta(t, 700, body["price"], 0)
 }

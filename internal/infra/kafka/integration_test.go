@@ -1,0 +1,349 @@
+//go:build integration
+
+package kafka_test
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	kafkago "github.com/segmentio/kafka-go"
+	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.uber.org/goleak"
+	"go.uber.org/mock/gomock"
+
+	"github.com/Zuneve/template/internal/infra/kafka"
+)
+
+const partitions = 3
+
+func TestMain(m *testing.M) {
+	// kafka-go keeps a few background goroutines of its own; the goleak check
+	// is about ours: a consumer or a producer that does not stop.
+	goleak.VerifyTestMain(m, goleak.IgnoreCurrent())
+}
+
+func brokers(t *testing.T) []string {
+	t.Helper()
+
+	v := os.Getenv("BROKER_BROKERS")
+	if v == "" {
+		t.Fatal("BROKER_BROKERS is not set: start the environment with `tripgoctl environment start` and run `make test-integration`")
+	}
+	return strings.Split(v, ",")
+}
+
+// newTopic creates a topic with three partitions that lives for one test.
+func newTopic(t *testing.T) string {
+	t.Helper()
+
+	name := "test." + uuid.NewString()
+	transport := &kafkago.Transport{}
+	client := &kafkago.Client{Addr: kafkago.TCP(brokers(t)...), Transport: transport}
+	resp, err := client.CreateTopics(t.Context(), &kafkago.CreateTopicsRequest{
+		Topics: []kafkago.TopicConfig{{Topic: name, NumPartitions: partitions, ReplicationFactor: 1}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, resp.Errors[name])
+
+	t.Cleanup(func() {
+		_, _ = client.DeleteTopics(context.Background(), &kafkago.DeleteTopicsRequest{Topics: []string{name}})
+		transport.CloseIdleConnections()
+	})
+	return name
+}
+
+type tracing struct {
+	provider *sdktrace.TracerProvider
+	recorder *tracetest.SpanRecorder
+}
+
+func newTracing(t *testing.T) tracing {
+	t.Helper()
+
+	rec := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec))
+	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+	return tracing{provider: tp, recorder: rec}
+}
+
+func newProducer(t *testing.T, tr tracing) *kafka.Producer {
+	t.Helper()
+
+	m := NewMockpublishMetrics(gomock.NewController(t))
+	m.EXPECT().MessagingPublishFinished(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+	p := kafka.NewProducer(brokers(t), m, tr.provider, propagation.TraceContext{})
+	t.Cleanup(func() { require.NoError(t, p.Close()) })
+	return p
+}
+
+type consumerOpts struct {
+	topic       string
+	group       string
+	concurrency int
+}
+
+func startConsumer(t *testing.T, tr tracing, o consumerOpts, h kafka.Handler) (stop func()) {
+	t.Helper()
+
+	if o.group == "" {
+		o.group = "group-" + uuid.NewString()
+	}
+	c := kafka.NewConsumer(kafka.ConsumerConfig{
+		Brokers: brokers(t), Topic: o.topic, GroupID: o.group, Concurrency: o.concurrency,
+	}, h, slog.New(slog.NewTextHandler(io.Discard, nil)), tr.provider, propagation.TraceContext{})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- c.Run(ctx) }()
+
+	var once sync.Once
+	stop = func() {
+		once.Do(func() {
+			cancel()
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+			case <-time.After(30 * time.Second):
+				t.Fatal("consumer did not stop")
+			}
+		})
+	}
+	t.Cleanup(stop)
+	return stop
+}
+
+func publish(t *testing.T, p *kafka.Producer, topic, key, value string, headers map[string]string) {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	require.NoError(t, p.Publish(ctx, kafka.Message{
+		Topic: topic, Key: []byte(key), Value: []byte(value), Headers: headers,
+	}))
+}
+
+func lagOf(t *testing.T, topic, group string) int64 {
+	t.Helper()
+
+	reader := kafka.NewLagReader(brokers(t), topic, group)
+	defer reader.Close()
+
+	lag, err := reader.Lag(t.Context())
+	require.NoError(t, err)
+	return lag
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	require.Eventually(t, cond, 30*time.Second, 50*time.Millisecond, what)
+}
+
+func TestRoundTrip_KeyValueHeadersAndTrace(t *testing.T) {
+	topic, tr := newTopic(t), newTracing(t)
+	got := make(chan kafka.Message, 1)
+	startConsumer(t, tr, consumerOpts{topic: topic}, func(_ context.Context, m kafka.Message) error {
+		got <- m
+		return nil
+	})
+
+	publish(t, newProducer(t, tr), topic, "driver-1", `{"a":1}`, map[string]string{"event_type": "x"})
+
+	select {
+	case m := <-got:
+		require.Equal(t, topic, m.Topic)
+		require.Equal(t, "driver-1", string(m.Key))
+		require.Equal(t, `{"a":1}`, string(m.Value))
+		require.Equal(t, "x", m.Headers["event_type"])
+		require.NotEmpty(t, m.Headers["traceparent"], "the trace context rides in a header")
+	case <-time.After(30 * time.Second):
+		t.Fatal("message was not consumed")
+	}
+
+	waitFor(t, "publish and consume spans in one trace", func() bool { return len(tr.recorder.Ended()) >= 2 })
+	var publishSpan, consumeSpan sdktrace.ReadOnlySpan
+	for _, s := range tr.recorder.Ended() {
+		switch s.Name() {
+		case topic + " publish":
+			publishSpan = s
+		case topic + " consume":
+			consumeSpan = s
+		}
+	}
+	require.NotNil(t, publishSpan)
+	require.NotNil(t, consumeSpan)
+	require.Equal(t, publishSpan.SpanContext().TraceID(), consumeSpan.SpanContext().TraceID())
+	require.Equal(t, publishSpan.SpanContext().SpanID(), consumeSpan.Parent().SpanID())
+}
+
+func TestPublish_SameKeySamePartition(t *testing.T) {
+	topic, tr := newTopic(t), newTracing(t)
+	var mu sync.Mutex
+	partitionOf := map[string]map[int]bool{}
+	var count atomic.Int32
+	startConsumer(t, tr, consumerOpts{topic: topic, concurrency: 3}, func(_ context.Context, m kafka.Message) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if partitionOf[string(m.Key)] == nil {
+			partitionOf[string(m.Key)] = map[int]bool{}
+		}
+		partitionOf[string(m.Key)][m.Partition] = true
+		count.Add(1)
+		return nil
+	})
+
+	p := newProducer(t, tr)
+	keys := []string{"a", "b", "c", "d", "e", "f"}
+	for i := range 4 {
+		for _, k := range keys {
+			publish(t, p, topic, k, string(rune('0'+i)), nil)
+		}
+	}
+
+	waitFor(t, "all messages consumed", func() bool { return int(count.Load()) == 4*len(keys) })
+	used := map[int]bool{}
+	for k, ps := range partitionOf {
+		require.Len(t, ps, 1, "key %s must stay in one partition", k)
+		for p := range ps {
+			used[p] = true
+		}
+	}
+	require.Greater(t, len(used), 1, "different keys spread over partitions")
+}
+
+func TestConsumer_OrderInsidePartitionAndBoundedConcurrency(t *testing.T) {
+	topic, tr := newTopic(t), newTracing(t)
+	const limit = 2
+	var mu sync.Mutex
+	var current, peak int
+	seen := map[string][]string{}
+	var count atomic.Int32
+	startConsumer(t, tr, consumerOpts{topic: topic, concurrency: limit}, func(_ context.Context, m kafka.Message) error {
+		mu.Lock()
+		current++
+		peak = max(peak, current)
+		mu.Unlock()
+
+		time.Sleep(30 * time.Millisecond)
+
+		mu.Lock()
+		current--
+		seen[string(m.Key)] = append(seen[string(m.Key)], string(m.Value))
+		mu.Unlock()
+		count.Add(1)
+		return nil
+	})
+
+	p := newProducer(t, tr)
+	keys := []string{"a", "b", "c", "d", "e", "f"}
+	for i := range 5 {
+		for _, k := range keys {
+			publish(t, p, topic, k, string(rune('0'+i)), nil)
+		}
+	}
+
+	waitFor(t, "all messages consumed", func() bool { return int(count.Load()) == 5*len(keys) })
+	mu.Lock()
+	defer mu.Unlock()
+	for k, values := range seen {
+		require.Equal(t, []string{"0", "1", "2", "3", "4"}, values, "key %s must be handled in order", k)
+	}
+	require.LessOrEqual(t, peak, limit, "no more than Concurrency messages at once")
+	require.Equal(t, limit, peak, "and the limit is actually used")
+}
+
+func TestConsumer_CommitsAfterHandlerAndLagGoesToZero(t *testing.T) {
+	topic, tr := newTopic(t), newTracing(t)
+	const group = "lag-group"
+	release := make(chan struct{})
+	var started atomic.Int32
+	startConsumer(t, tr, consumerOpts{topic: topic, group: group, concurrency: 1}, func(_ context.Context, _ kafka.Message) error {
+		started.Add(1)
+		<-release
+		return nil
+	})
+
+	p := newProducer(t, tr)
+	for range 3 {
+		publish(t, p, topic, "same", "v", nil)
+	}
+	waitFor(t, "the handler is holding the first message", func() bool { return started.Load() == 1 })
+	require.Equal(t, int64(3), lagOf(t, topic, group), "nothing is committed while the handler is busy")
+
+	close(release)
+	waitFor(t, "lag goes to zero", func() bool { return lagOf(t, topic, group) == 0 })
+}
+
+func TestConsumer_HandlerErrorKeepsOffsetAndRetries(t *testing.T) {
+	topic, tr := newTopic(t), newTracing(t)
+	const group = "retry-group"
+	var attempts atomic.Int32
+	startConsumer(t, tr, consumerOpts{topic: topic, group: group}, func(_ context.Context, _ kafka.Message) error {
+		if attempts.Add(1) == 1 {
+			return errors.New("dlq is down")
+		}
+		return nil
+	})
+
+	publish(t, newProducer(t, tr), topic, "k", "v", nil)
+
+	waitFor(t, "second attempt", func() bool { return attempts.Load() >= 2 })
+	waitFor(t, "committed after success", func() bool { return lagOf(t, topic, group) == 0 })
+	require.Equal(t, int32(2), attempts.Load())
+}
+
+func TestConsumer_ShutdownFinishesCurrentMessage(t *testing.T) {
+	topic, tr := newTopic(t), newTracing(t)
+	const group = "shutdown-group"
+	started := make(chan struct{})
+	var finished atomic.Bool
+	stop := startConsumer(t, tr, consumerOpts{topic: topic, group: group}, func(_ context.Context, _ kafka.Message) error {
+		close(started)
+		time.Sleep(500 * time.Millisecond)
+		finished.Store(true)
+		return nil
+	})
+
+	p := newProducer(t, tr)
+	publish(t, p, topic, "k", "first", nil)
+	publish(t, p, topic, "k", "second", nil)
+	<-started
+
+	stop()
+
+	require.True(t, finished.Load(), "the message in hand is finished before Run returns")
+	require.Equal(t, int64(1), lagOf(t, topic, group), "the first is committed, the second waits for the next start")
+}
+
+func TestPublish_RequiresTopic(t *testing.T) {
+	p := newProducer(t, newTracing(t))
+
+	require.Error(t, p.Publish(t.Context(), kafka.Message{Key: []byte("k")}))
+}
+
+func TestPublish_BrokerDownFailsWithinContext(t *testing.T) {
+	m := NewMockpublishMetrics(gomock.NewController(t))
+	m.EXPECT().MessagingPublishFinished(gomock.Any(), "t", gomock.Any())
+	tr := newTracing(t)
+	p := kafka.NewProducer([]string{"127.0.0.1:1"}, m, tr.provider, propagation.TraceContext{})
+	defer func() { _ = p.Close() }()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	err := p.Publish(ctx, kafka.Message{Topic: "t", Key: []byte("k"), Value: []byte("v")})
+
+	require.Error(t, err)
+	require.Less(t, time.Since(start), 5*time.Second)
+}

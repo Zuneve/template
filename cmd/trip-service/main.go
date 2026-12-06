@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -55,6 +56,14 @@ func run() error {
 	// shutdown.
 	app.StartBackground(context.WithoutCancel(ctx))
 
+	grpcListener, err := net.Listen("tcp", cfg.GRPC.Addr)
+	if err != nil {
+		_ = app.StopBackground(context.Background())
+		_ = otel.Shutdown(context.Background())
+		app.Close()
+		return fmt.Errorf("listen grpc %s: %w", cfg.GRPC.Addr, err)
+	}
+
 	serveErr := make(chan error, 1)
 	go func() {
 		serveErr <- srv.ListenAndServe()
@@ -64,12 +73,22 @@ func run() error {
 		slog.String("version", version),
 	)
 
+	grpcServeErr := make(chan error, 1)
+	go func() {
+		grpcServeErr <- app.GRPCServer().Serve(grpcListener)
+	}()
+	logger.InfoContext(ctx, "grpc server started", slog.String("addr", grpcListener.Addr().String()))
+
 	var serveFailure error
 	select {
 	case <-ctx.Done():
 	case err := <-serveErr:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			serveFailure = fmt.Errorf("http server: %w", err)
+		}
+	case err := <-grpcServeErr:
+		if err != nil {
+			serveFailure = fmt.Errorf("grpc server: %w", err)
 		}
 	}
 
@@ -78,13 +97,20 @@ func run() error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancel()
 
-	// 1. No new HTTP requests; the ones in flight finish (they may still cancel queued pushes).
-	logger.InfoContext(shutdownCtx, "http server stopping")
+	// 1. No new HTTP or gRPC requests; the ones in flight finish (they may
+	// still cancel queued pushes). Both servers stop at the same time and
+	// share the one budget.
+	logger.InfoContext(shutdownCtx, "servers stopping")
+	grpcShutdown := make(chan error, 1)
+	go func() {
+		grpcShutdown <- app.GRPCServer().Shutdown(shutdownCtx)
+	}()
 	shutdownErr := srv.Shutdown(shutdownCtx)
 	if shutdownErr != nil {
 		_ = srv.Close()
 	}
-	logger.InfoContext(shutdownCtx, "http server stopped")
+	grpcShutdownErr := <-grpcShutdown
+	logger.InfoContext(shutdownCtx, "servers stopped")
 
 	// 2. Scanner stops, then the workers drain what is already queued.
 	logger.InfoContext(shutdownCtx, "background components stopping")
@@ -100,7 +126,7 @@ func run() error {
 	app.Close()
 	logger.InfoContext(shutdownCtx, "shutdown complete")
 
-	if err := errors.Join(serveFailure, shutdownErr, backgroundErr); err != nil {
+	if err := errors.Join(serveFailure, shutdownErr, grpcShutdownErr, backgroundErr); err != nil {
 		return fmt.Errorf("graceful shutdown: %w", err)
 	}
 	return nil
