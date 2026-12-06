@@ -326,7 +326,7 @@ grpcurl -plaintext -d '{"trip_id":"'$TRIP_ID'"}' localhost:9091 tripgo.trip.v1.T
 | `GetTrip` | возвращает поездку |
 | `FinishTrip` | завершает поездку, публикует событие |
 | `AddPosition` | сохраняет координату |
-| `ListPositions` | маршрут поездки целиком; поля `from`, `to`, `limit` запроса пока не применяются: usecase фильтров не имеет, HTTP тоже отдаёт весь маршрут |
+| `ListPositions` | маршрут поездки целиком, как и в HTTP |
 
 Ошибки собраны в одном месте, `internal/grpc/grpcerror`:
 

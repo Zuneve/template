@@ -82,11 +82,14 @@ message AddPositionRequest {
   google.protobuf.Timestamp recorded_at = 3;
 }
 
+// Маршрут отдаётся целиком, как и в HTTP. Фильтры from/to/limit были в
+// заготовке, но ни usecase, ни HTTP-контракт их не поддерживают, поэтому
+// убраны; номера и имена зарезервированы.
 message ListPositionsRequest {
+  reserved 2, 3, 4;
+  reserved "from", "to", "limit";
+
   string trip_id = 1;
-  google.protobuf.Timestamp from = 2;
-  google.protobuf.Timestamp to = 3;
-  int32 limit = 4;
 }
 
 message ListPositionsResponse {
