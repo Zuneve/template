@@ -30,6 +30,11 @@ type (
 		Do(ctx context.Context, fn func(ctx context.Context) error) error
 	}
 
+	// tripCache drops the trip from the read cache after the commit.
+	tripCache interface {
+		Invalidate(ctx context.Context, id uuid.UUID)
+	}
+
 	tripMetrics interface {
 		TripCreated(ctx context.Context)
 	}

@@ -30,6 +30,7 @@ type fixture struct {
 	idempotency *MockidempotencyRepository
 	tx          *MocktxManager
 	metrics     *MocktripMetrics
+	cache       *MocktripCache
 	usecase     *create.Usecase
 }
 
@@ -42,9 +43,10 @@ func newFixture(t *testing.T) *fixture {
 		history:     NewMockhistoryRepository(ctrl),
 		idempotency: NewMockidempotencyRepository(ctrl),
 		tx:          NewMocktxManager(ctrl),
+		cache:       NewMocktripCache(ctrl),
 		metrics:     NewMocktripMetrics(ctrl),
 	}
-	f.usecase = create.New(f.trips, f.history, f.idempotency, f.tx, f.metrics, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	f.usecase = create.New(f.trips, f.history, f.idempotency, f.tx, f.metrics, f.cache, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	return f
 }
 
@@ -93,6 +95,7 @@ func claimedRecord(t *testing.T, in create.Input) model.IdempotencyRecord {
 	f.trips.EXPECT().Create(gomock.Any(), gomock.Any()).Return(nil)
 	f.history.EXPECT().AddStatusHistory(gomock.Any(), gomock.Any()).Return(nil)
 	f.metrics.EXPECT().TripCreated(gomock.Any())
+	f.cache.EXPECT().Invalidate(gomock.Any(), gomock.Any())
 
 	_, err := f.usecase.Execute(t.Context(), in)
 	require.NoError(t, err)
@@ -118,6 +121,7 @@ func TestExecute_WithoutKey_CreatesTripAndHistory(t *testing.T) {
 			return nil
 		})
 	f.metrics.EXPECT().TripCreated(gomock.Any())
+	f.cache.EXPECT().Invalidate(gomock.Any(), gomock.Any())
 
 	out, err := f.usecase.Execute(t.Context(), validInput())
 
@@ -234,6 +238,7 @@ func TestExecute_NewKey_ClaimsKeyAndCreatesTrip(t *testing.T) {
 		})
 	f.history.EXPECT().AddStatusHistory(gomock.Any(), gomock.Any()).Return(nil)
 	f.metrics.EXPECT().TripCreated(gomock.Any())
+	f.cache.EXPECT().Invalidate(gomock.Any(), gomock.Any())
 
 	out, err := f.usecase.Execute(t.Context(), withKey(validInput()))
 

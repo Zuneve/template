@@ -104,7 +104,7 @@ func TestIntegration_SaveUpdatesLastPositionAt(t *testing.T) {
 	i := setupIntegration(t)
 	ctx := context.Background()
 	tr := i.createTrip(t)
-	uc := saveposition.New(i.repo, i.repo, i.tx, noopMetrics{}, noopQueue{})
+	uc := saveposition.New(i.repo, i.repo, i.tx, noopMetrics{}, noopQueue{}, noopCache{})
 	require.Nil(t, i.lastPositionAt(t, tr.ID))
 
 	newer := time.Now().Add(-time.Minute)
@@ -125,7 +125,7 @@ func TestIntegration_SaveUpdatesLastPositionAt(t *testing.T) {
 func TestIntegration_SaveRollsBackWhenSecondWriteFails(t *testing.T) {
 	i := setupIntegration(t)
 	tr := i.createTrip(t)
-	uc := saveposition.New(i.repo, failingTouch{i.repo}, i.tx, noopMetrics{}, noopQueue{})
+	uc := saveposition.New(i.repo, failingTouch{i.repo}, i.tx, noopMetrics{}, noopQueue{}, noopCache{})
 
 	_, err := uc.Execute(context.Background(), positionInput(tr.ID, time.Now().Add(-time.Minute)))
 
@@ -140,7 +140,7 @@ func TestIntegration_SaveRejectsCompletedTripAndStoresNothing(t *testing.T) {
 	tr := i.createTrip(t)
 	require.NoError(t, tr.Finish(time.Now().UTC().Truncate(time.Microsecond)))
 	require.NoError(t, i.repo.Update(ctx, tr))
-	uc := saveposition.New(i.repo, i.repo, i.tx, noopMetrics{}, noopQueue{})
+	uc := saveposition.New(i.repo, i.repo, i.tx, noopMetrics{}, noopQueue{}, noopCache{})
 
 	_, err := uc.Execute(ctx, positionInput(tr.ID, time.Now().Add(-time.Minute)))
 
@@ -151,9 +151,13 @@ func TestIntegration_SaveRejectsCompletedTripAndStoresNothing(t *testing.T) {
 
 func TestIntegration_SaveUnknownTrip(t *testing.T) {
 	i := setupIntegration(t)
-	uc := saveposition.New(i.repo, i.repo, i.tx, noopMetrics{}, noopQueue{})
+	uc := saveposition.New(i.repo, i.repo, i.tx, noopMetrics{}, noopQueue{}, noopCache{})
 
 	_, err := uc.Execute(context.Background(), positionInput(uuid.New(), time.Now().Add(-time.Minute)))
 
 	require.ErrorIs(t, err, domain.ErrTripNotFound)
 }
+
+type noopCache struct{}
+
+func (noopCache) Invalidate(context.Context, uuid.UUID) {}

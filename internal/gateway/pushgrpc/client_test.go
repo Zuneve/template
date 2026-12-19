@@ -251,3 +251,26 @@ func TestNew_RejectsNonPositiveTimeout(t *testing.T) {
 
 	require.Error(t, err)
 }
+
+func TestRetryable(t *testing.T) {
+	tests := []struct {
+		code      grpccodes.Code
+		wantRetry bool
+	}{
+		{grpccodes.Unavailable, true},
+		{grpccodes.DeadlineExceeded, true},
+		{grpccodes.ResourceExhausted, true},
+		{grpccodes.InvalidArgument, false},
+		{grpccodes.NotFound, false},
+		{grpccodes.PermissionDenied, false},
+		{grpccodes.FailedPrecondition, false},
+		{grpccodes.Internal, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.code.String(), func(t *testing.T) {
+			require.Equal(t, tc.wantRetry, pushgrpc.Retryable(&pushgrpc.StatusError{Code: tc.code, Err: status.Error(tc.code, "x")}))
+		})
+	}
+
+	require.False(t, pushgrpc.Retryable(errors.New("not a status error")))
+}

@@ -28,6 +28,7 @@ type fixture struct {
 	metrics *MocktripMetrics
 	events  *MockeventPublisher
 	logs    *bytes.Buffer
+	cache   *MocktripCache
 	usecase *finish.Usecase
 }
 
@@ -39,6 +40,7 @@ func newFixture(t *testing.T) *fixture {
 		trips:   NewMocktripRepository(ctrl),
 		history: NewMockhistoryRepository(ctrl),
 		tx:      NewMocktxManager(ctrl),
+		cache:   NewMocktripCache(ctrl),
 		metrics: NewMocktripMetrics(ctrl),
 		events:  NewMockeventPublisher(ctrl),
 		logs:    &bytes.Buffer{},
@@ -47,7 +49,7 @@ func newFixture(t *testing.T) *fixture {
 		DoAndReturn(func(ctx context.Context, fn func(context.Context) error) error {
 			return fn(ctx)
 		}).AnyTimes()
-	f.usecase = finish.New(f.trips, f.history, f.tx, f.metrics, f.events, slog.New(slog.NewJSONHandler(f.logs, nil)))
+	f.usecase = finish.New(f.trips, f.history, f.tx, f.metrics, f.events, f.cache, slog.New(slog.NewJSONHandler(f.logs, nil)))
 	return f
 }
 
@@ -74,6 +76,7 @@ func TestExecute_FinishesActiveTrip(t *testing.T) {
 			return nil
 		})
 	f.metrics.EXPECT().TripCompleted(gomock.Any())
+	f.cache.EXPECT().Invalidate(gomock.Any(), gomock.Any())
 	f.events.EXPECT().TripCompleted(gomock.Any(), gomock.Any()).
 		DoAndReturn(func(_ context.Context, trip domain.Trip) error {
 			require.Equal(t, tripID, trip.ID)
@@ -95,6 +98,7 @@ func TestExecute_PublishFailureDoesNotFailTheFinish(t *testing.T) {
 	f.trips.EXPECT().Update(gomock.Any(), gomock.Any()).Return(nil)
 	f.history.EXPECT().AddStatusHistory(gomock.Any(), gomock.Any()).Return(nil)
 	f.metrics.EXPECT().TripCompleted(gomock.Any())
+	f.cache.EXPECT().Invalidate(gomock.Any(), gomock.Any())
 	f.events.EXPECT().TripCompleted(gomock.Any(), gomock.Any()).Return(errBoom)
 
 	trip, err := f.usecase.Execute(t.Context(), tripID)

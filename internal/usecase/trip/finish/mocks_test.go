@@ -184,6 +184,42 @@ func (mr *MocktripMetricsMockRecorder) TripCompleted(ctx any) *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "TripCompleted", reflect.TypeOf((*MocktripMetrics)(nil).TripCompleted), ctx)
 }
 
+// MocktripCache is a mock of tripCache interface.
+type MocktripCache struct {
+	ctrl     *gomock.Controller
+	recorder *MocktripCacheMockRecorder
+	isgomock struct{}
+}
+
+// MocktripCacheMockRecorder is the mock recorder for MocktripCache.
+type MocktripCacheMockRecorder struct {
+	mock *MocktripCache
+}
+
+// NewMocktripCache creates a new mock instance.
+func NewMocktripCache(ctrl *gomock.Controller) *MocktripCache {
+	mock := &MocktripCache{ctrl: ctrl}
+	mock.recorder = &MocktripCacheMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MocktripCache) EXPECT() *MocktripCacheMockRecorder {
+	return m.recorder
+}
+
+// Invalidate mocks base method.
+func (m *MocktripCache) Invalidate(ctx context.Context, id uuid.UUID) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "Invalidate", ctx, id)
+}
+
+// Invalidate indicates an expected call of Invalidate.
+func (mr *MocktripCacheMockRecorder) Invalidate(ctx, id any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Invalidate", reflect.TypeOf((*MocktripCache)(nil).Invalidate), ctx, id)
+}
+
 // MockeventPublisher is a mock of eventPublisher interface.
 type MockeventPublisher struct {
 	ctrl     *gomock.Controller

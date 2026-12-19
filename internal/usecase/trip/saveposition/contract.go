@@ -28,6 +28,12 @@ type (
 		PositionSaved(ctx context.Context)
 	}
 
+	// tripCache drops the trip from the read cache; its last_position_at has
+	// just changed.
+	tripCache interface {
+		Invalidate(ctx context.Context, id uuid.UUID)
+	}
+
 	// positionQueue holds the trips waiting for a REQUEST_POSITION push. A
 	// trip that just reported a position no longer needs one.
 	positionQueue interface {

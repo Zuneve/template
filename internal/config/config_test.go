@@ -23,13 +23,29 @@ const (
 	keyCommandsTopic = "TRIP_COMMANDS_TOPIC"
 	keyDLQTopic      = "TRIP_COMMANDS_DLQ_TOPIC"
 	keyGroup         = "CONSUMER_GROUP"
+
+	keyPushTaskBudget         = "PUSH_TASK_BUDGET"
+	keyPushRetryMaxAttempts   = "PUSH_RETRY_MAX_ATTEMPTS"
+	keyPushBackoffMax         = "PUSH_BACKOFF_MAX"
+	keyPushBackoffMultiplier  = "PUSH_BACKOFF_MULTIPLIER"
+	keyPushBackoffJitter      = "PUSH_BACKOFF_JITTER"
+	keyPushRateLimitRps       = "PUSH_RATE_LIMIT_RPS"
+	keyPushRateLimitBurst     = "PUSH_RATE_LIMIT_BURST"
+	keyPushBreakerFailures    = "PUSH_BREAKER_FAILURES"
+	keyEventsRetryMaxAttempts = "EVENTS_RETRY_MAX_ATTEMPTS"
+	keyEventsPublishBudget    = "EVENTS_PUBLISH_BUDGET"
+	keyCacheShards            = "CACHE_SHARDS"
+	keyCacheTtl               = "CACHE_TTL"
+	keyCacheMaxEntries        = "CACHE_MAX_ENTRIES"
 )
+
+const tenSeconds = "10s"
 
 func validEnv() map[string]string {
 	return map[string]string{
 		"HTTP_ADDR":                  ":8080",
 		"LOG_LEVEL":                  "info",
-		"SHUTDOWN_TIMEOUT":           "10s",
+		"SHUTDOWN_TIMEOUT":           tenSeconds,
 		"DATABASE_URL":               "postgres://localhost:5432/db",
 		"DATABASE_MAX_CONNS":         "10",
 		"DATABASE_MIN_CONNS":         "2",
@@ -49,6 +65,28 @@ func validEnv() map[string]string {
 		keyCommandsTopic:             "trip.commands.v1",
 		keyDLQTopic:                  "trip.commands.v1.dlq",
 		keyGroup:                     "trip-service",
+
+		keyPushTaskBudget:                  "3s",
+		keyPushRetryMaxAttempts:            "3",
+		"PUSH_BACKOFF_INITIAL":             "100ms",
+		keyPushBackoffMax:                  "2s",
+		keyPushBackoffMultiplier:           "2.0",
+		keyPushBackoffJitter:               "0.2",
+		keyPushRateLimitRps:                "20",
+		keyPushRateLimitBurst:              "10",
+		keyPushBreakerFailures:             "5",
+		"PUSH_BREAKER_OPEN_TIMEOUT":        tenSeconds,
+		"PUSH_BREAKER_HALF_OPEN_SUCCESSES": "2",
+		keyEventsRetryMaxAttempts:          "3",
+		"EVENTS_BACKOFF_INITIAL":           "50ms",
+		"EVENTS_BACKOFF_MAX":               "500ms",
+		"EVENTS_BACKOFF_MULTIPLIER":        "2.0",
+		"EVENTS_BACKOFF_JITTER":            "0.2",
+		keyEventsPublishBudget:             "2s",
+		keyCacheShards:                     "16",
+		keyCacheTtl:                        "30s",
+		keyCacheMaxEntries:                 "10000",
+		"CACHE_CLEANUP_INTERVAL":           tenSeconds,
 	}
 }
 
@@ -80,6 +118,14 @@ func TestLoad_Valid(t *testing.T) {
 		GRPCAddr:       "localhost:9090",
 		Transport:      config.PushTransportGRPC,
 		RequestTimeout: time.Second,
+		TaskBudget:     3 * time.Second,
+		Retry: config.RetryConfig{
+			MaxAttempts: 3, BackoffInitial: 100 * time.Millisecond, BackoffMax: 2 * time.Second,
+			BackoffMultiplier: 2, BackoffJitter: 0.2,
+		},
+		RateLimitRPS:   20,
+		RateLimitBurst: 10,
+		Breaker:        config.BreakerConfig{Failures: 5, OpenTimeout: 10 * time.Second, HalfOpenSuccesses: 2},
 	}, cfg.Push)
 }
 
@@ -94,6 +140,11 @@ func TestLoad_Lab4Settings(t *testing.T) {
 		CommandsTopic:    "trip.commands.v1",
 		CommandsDLQTopic: "trip.commands.v1.dlq",
 		ConsumerGroup:    "trip-service",
+		EventsRetry: config.RetryConfig{
+			MaxAttempts: 3, BackoffInitial: 50 * time.Millisecond, BackoffMax: 500 * time.Millisecond,
+			BackoffMultiplier: 2, BackoffJitter: 0.2,
+		},
+		EventsPublishBudget: 2 * time.Second,
 	}, cfg.Broker)
 }
 
@@ -156,4 +207,54 @@ func TestLoad_PushTransport(t *testing.T) {
 
 		require.ErrorContains(t, err, "PUSH_TRANSPORT must be")
 	})
+}
+
+func TestLoad_Lab5Settings(t *testing.T) {
+	cfg, err := load(t, nil)
+
+	require.NoError(t, err)
+	require.Equal(t, config.CacheConfig{Shards: 16, TTL: 30 * time.Second, MaxEntries: 10000, CleanupInterval: 10 * time.Second}, cfg.Cache)
+}
+
+func TestLoad_MissingLab5Settings(t *testing.T) {
+	for _, key := range []string{
+		keyPushTaskBudget, keyPushRetryMaxAttempts, "PUSH_BACKOFF_INITIAL", keyPushBackoffMax, keyPushBackoffMultiplier,
+		keyPushBackoffJitter, keyPushRateLimitRps, keyPushRateLimitBurst, keyPushBreakerFailures,
+		"PUSH_BREAKER_OPEN_TIMEOUT", "PUSH_BREAKER_HALF_OPEN_SUCCESSES", keyEventsRetryMaxAttempts,
+		keyEventsPublishBudget, keyCacheShards, keyCacheTtl, keyCacheMaxEntries, "CACHE_CLEANUP_INTERVAL",
+	} {
+		t.Run(key, func(t *testing.T) {
+			_, err := load(t, map[string]string{key: ""})
+			require.ErrorContains(t, err, key+" is required")
+		})
+	}
+}
+
+func TestLoad_InvalidLab5Settings(t *testing.T) {
+	tests := []struct {
+		name     string
+		override map[string]string
+		wantErr  string
+	}{
+		{"budget below one attempt", map[string]string{keyPushTaskBudget: "500ms"}, "PUSH_TASK_BUDGET (500ms) must not be below PUSH_REQUEST_TIMEOUT"},
+		{"no attempts", map[string]string{keyPushRetryMaxAttempts: "0"}, "PUSH_RETRY_MAX_ATTEMPTS must be at least 1"},
+		{"max below initial", map[string]string{keyPushBackoffMax: "10ms"}, "PUSH_BACKOFF_MAX must not be below"},
+		{"shrinking backoff", map[string]string{keyPushBackoffMultiplier: "0.5"}, "PUSH_BACKOFF_MULTIPLIER must be at least 1"},
+		{"jitter above 1", map[string]string{keyPushBackoffJitter: "1.5"}, "PUSH_BACKOFF_JITTER must be between 0 and 1"},
+		{"jitter not a number", map[string]string{keyPushBackoffJitter: "some"}, "PUSH_BACKOFF_JITTER: invalid number"},
+		{"zero rps", map[string]string{keyPushRateLimitRps: "0"}, "PUSH_RATE_LIMIT_RPS must be positive"},
+		{"zero burst", map[string]string{keyPushRateLimitBurst: "0"}, "PUSH_RATE_LIMIT_BURST must be at least 1"},
+		{"breaker without failures", map[string]string{keyPushBreakerFailures: "0"}, "PUSH_BREAKER_FAILURES must be at least 1"},
+		{"events budget", map[string]string{keyEventsPublishBudget: "0s"}, "EVENTS_PUBLISH_BUDGET must be positive"},
+		{"events attempts", map[string]string{keyEventsRetryMaxAttempts: "0"}, "EVENTS_RETRY_MAX_ATTEMPTS must be at least 1"},
+		{"no shards", map[string]string{keyCacheShards: "0"}, "CACHE_SHARDS must be at least 1"},
+		{"zero ttl", map[string]string{keyCacheTtl: "0s"}, "CACHE_TTL must be positive"},
+		{"fewer entries than shards", map[string]string{keyCacheMaxEntries: "4"}, "CACHE_MAX_ENTRIES must be at least CACHE_SHARDS"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := load(t, tt.override)
+			require.ErrorContains(t, err, tt.wantErr)
+		})
+	}
 }

@@ -154,3 +154,20 @@ func (c metadataCarrier) Keys() []string {
 	}
 	return keys
 }
+
+// Retryable says whether a failed call is worth repeating. UNAVAILABLE (the
+// Push Service is down), DEADLINE_EXCEEDED (too slow) and RESOURCE_EXHAUSTED
+// (pushing back) may pass on their own. INVALID_ARGUMENT and the other codes
+// say the request is wrong: the answer would be the same, so it is not repeated.
+// The Push Service does not send a retry delay over gRPC, so only a verdict is returned.
+func Retryable(err error) bool {
+	var statusErr *StatusError
+	if !errors.As(err, &statusErr) {
+		return false
+	}
+	switch statusErr.Code {
+	case codes.Unavailable, codes.DeadlineExceeded, codes.ResourceExhausted:
+		return !errors.Is(err, context.Canceled)
+	}
+	return false
+}

@@ -438,3 +438,53 @@ func TestProducer_FinishedTripPublishesEvent(t *testing.T) {
 	require.Equal(t, driverID.String(), body["driver_id"])
 	require.InDelta(t, 700, body["price"], 0)
 }
+
+// httpTrip runs one request through the HTTP handler and decodes the trip.
+func httpTrip(t *testing.T, app *container.Container, method, path, body string, wantStatus int) map[string]any {
+	t.Helper()
+
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(rec, req)
+	require.Equal(t, wantStatus, rec.Code, rec.Body.String())
+
+	var out map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	return out
+}
+
+func TestGetTrip_CacheNeverShowsAStaleTrip(t *testing.T) {
+	push := newFakePush(t)
+	app := startContainer(t, push.URL)
+	driverID := uuid.New()
+	created := httpTrip(t, app, http.MethodPost, "/api/v1/trips",
+		`{"user_id":"`+uuid.NewString()+`","driver_id":"`+driverID.String()+
+			`","start_point":{"latitude":1,"longitude":2},"end_point":{"latitude":3,"longitude":4},"price":700}`,
+		http.StatusCreated)
+	id := created["id"].(string)
+	tripID := uuid.MustParse(id)
+	t.Cleanup(func() { testutil.CleanupTrips(t, testutil.Pool(t), tripID) })
+	path := "/api/v1/trips/" + id
+
+	// Read twice: the second answer comes from the cache.
+	for range 2 {
+		got := httpTrip(t, app, http.MethodGet, path, "", http.StatusOK)
+		require.Equal(t, "active", got["status"])
+		require.Nil(t, got["last_position_at"])
+	}
+
+	// A position changes last_position_at: the next read must show it.
+	recorded := time.Now().UTC().Truncate(time.Microsecond)
+	httpTrip(t, app, http.MethodPost, path+"/positions",
+		`{"coordinates":{"latitude":59.93,"longitude":30.33},"recorded_at":"`+recorded.Format(time.RFC3339Nano)+`"}`,
+		http.StatusCreated)
+	got := httpTrip(t, app, http.MethodGet, path, "", http.StatusOK)
+	require.NotNil(t, got["last_position_at"], "the cached trip was invalidated by the new position")
+
+	// Finishing changes the status: the next read must show completed.
+	httpTrip(t, app, http.MethodPost, path+"/finish", "", http.StatusOK)
+	got = httpTrip(t, app, http.MethodGet, path, "", http.StatusOK)
+	require.Equal(t, "completed", got["status"], "the cached trip was invalidated by the finish")
+	require.NotNil(t, got["finished_at"])
+}

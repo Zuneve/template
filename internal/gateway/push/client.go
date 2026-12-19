@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"time"
 
 	"github.com/google/uuid"
@@ -44,6 +45,9 @@ var ErrTransport = errors.New("push transport error")
 // and said no (4xx) or failed (5xx).
 type StatusError struct {
 	StatusCode int
+	// RetryAfter is the pause the Push Service asked for in the Retry-After
+	// header; zero if it did not ask for any.
+	RetryAfter time.Duration
 }
 
 func (e *StatusError) Error() string {
@@ -148,9 +152,47 @@ func (c *Client) RequestPosition(ctx context.Context, driverID, tripID uuid.UUID
 
 	span.SetAttributes(attribute.Int("http.response.status_code", resp.StatusCode))
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return &StatusError{StatusCode: resp.StatusCode}
+		return &StatusError{StatusCode: resp.StatusCode, RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())}
 	}
 	return nil
+}
+
+// parseRetryAfter reads a Retry-After value: a number of seconds or an HTTP
+// date. A missing, malformed or past value is 0.
+func parseRetryAfter(value string, now time.Time) time.Duration {
+	if value == "" {
+		return 0
+	}
+	if seconds, err := strconv.Atoi(value); err == nil {
+		return time.Duration(max(seconds, 0)) * time.Second
+	}
+	if at, err := http.ParseTime(value); err == nil {
+		return max(at.Sub(now), 0)
+	}
+	return 0
+}
+
+// Retryable says whether a failed call is worth repeating and for how long to
+// wait first. Worth repeating: no answer at all (timeout, refused connection),
+// 5xx, and 429, where a Retry-After value is passed on. Never repeated: the
+// other 4xx. They mean the request itself is wrong, so the answer would be
+// the same, and every repeat is more load on the neighbour for nothing.
+func Retryable(err error) (retry bool, after time.Duration) {
+	var statusErr *StatusError
+	switch {
+	case errors.As(err, &statusErr):
+		switch {
+		case statusErr.StatusCode == http.StatusTooManyRequests:
+			return true, statusErr.RetryAfter
+		case statusErr.StatusCode >= 500:
+			return true, 0
+		}
+		return false, 0
+	case errors.Is(err, ErrTransport):
+		// A cancelled context is the caller leaving, not the neighbour failing.
+		return !errors.Is(err, context.Canceled), 0
+	}
+	return false, 0
 }
 
 // Close drops idle connections; call it after the workers have stopped.

@@ -12,6 +12,10 @@ type (
 		Publish(ctx context.Context, msg kafka.Message) error
 	}
 
+	retrier interface {
+		Do(ctx context.Context, fn func(ctx context.Context) error) error
+	}
+
 	eventMetrics interface {
 		EventPublished(ctx context.Context, eventType, result string)
 	}

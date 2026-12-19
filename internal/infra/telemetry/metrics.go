@@ -44,6 +44,8 @@ type Metrics struct {
 	publishDuration  metric.Float64Histogram
 	eventsPublished  metric.Int64Counter
 	commandsConsumed metric.Int64Counter
+
+	resilienceMetrics
 }
 
 func NewMetrics(provider metric.MeterProvider) (*Metrics, error) {
@@ -158,13 +160,19 @@ func NewMetrics(provider metric.MeterProvider) (*Metrics, error) {
 		return nil, fmt.Errorf("create tripgo.commands.consumed: %w", err)
 	}
 
+	resilience, err := newResilienceMetrics(meter)
+	if err != nil {
+		return nil, err
+	}
+
 	return &Metrics{
-		meter:          meter,
-		requestTime:    requestTime,
-		activeRequests: activeRequests,
-		tripsCreated:   tripsCreated,
-		tripsCompleted: tripsCompleted,
-		positionsSaved: positionsSaved,
+		resilienceMetrics: resilience,
+		meter:             meter,
+		requestTime:       requestTime,
+		activeRequests:    activeRequests,
+		tripsCreated:      tripsCreated,
+		tripsCompleted:    tripsCompleted,
+		positionsSaved:    positionsSaved,
 
 		staleChecks:      staleChecks,
 		positionRequests: positionRequests,

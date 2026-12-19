@@ -28,6 +28,12 @@ type (
 		TripCompleted(ctx context.Context)
 	}
 
+	// tripCache drops the trip from the read cache. The call comes after the
+	// commit: the cache must not be refilled with the row as it was before.
+	tripCache interface {
+		Invalidate(ctx context.Context, id uuid.UUID)
+	}
+
 	eventPublisher interface {
 		TripCompleted(ctx context.Context, trip domain.Trip) error
 	}
