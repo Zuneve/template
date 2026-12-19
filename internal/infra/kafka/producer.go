@@ -21,6 +21,8 @@ const (
 	batchTimeout = 5 * time.Millisecond
 	writeTimeout = 10 * time.Second
 	maxAttempts  = 3
+
+	traceparentHeader = "traceparent"
 )
 
 // Producer publishes messages to any topic. The key decides the partition:
@@ -66,7 +68,8 @@ func NewProducer(
 
 // Publish writes msg to msg.Topic and returns once the broker has confirmed it
 // (acks from all in-sync replicas). The current trace context goes into the
-// headers, so the consumer continues the same trace. The caller bounds the
+// headers (unless the message already has one), so the consumer continues the
+// same trace. The caller bounds the
 // wait with ctx: with the broker down, the library retries until ctx ends.
 func (p *Producer) Publish(ctx context.Context, msg Message) (err error) {
 	if msg.Topic == "" {
@@ -87,18 +90,20 @@ func (p *Producer) Publish(ctx context.Context, msg Message) (err error) {
 		span.End()
 	}()
 
-	headers := make(map[string]string, len(msg.Headers)+2)
-	for k, v := range msg.Headers {
-		headers[k] = v
+	// The headers go out as they are, with their duplicates and their order.
+	// The trace context is added only if the message has none yet: a message
+	// that is passed on (to the DLQ) keeps the headers it came with.
+	headers := append([]Header(nil), msg.Headers...)
+	if _, has := headerValue(headers, traceparentHeader); !has {
+		p.propagator.Inject(ctx, headerCarrier{headers: &headers})
 	}
-	p.propagator.Inject(ctx, propagation.MapCarrier(headers))
 
 	start := time.Now()
 	err = p.writer.WriteMessages(ctx, kafkago.Message{
 		Topic:   msg.Topic,
 		Key:     msg.Key,
 		Value:   msg.Value,
-		Headers: toHeaders(headers),
+		Headers: toKafkaHeaders(headers),
 	})
 	p.metrics.MessagingPublishFinished(ctx, msg.Topic, time.Since(start))
 	if err != nil {
@@ -114,18 +119,18 @@ func (p *Producer) Close() error {
 	return err
 }
 
-func toHeaders(h map[string]string) []kafkago.Header {
+func toKafkaHeaders(h []Header) []kafkago.Header {
 	out := make([]kafkago.Header, 0, len(h))
-	for k, v := range h {
-		out = append(out, kafkago.Header{Key: k, Value: []byte(v)})
+	for _, header := range h {
+		out = append(out, kafkago.Header{Key: header.Key, Value: header.Value})
 	}
 	return out
 }
 
-func fromHeaders(h []kafkago.Header) map[string]string {
-	out := make(map[string]string, len(h))
+func fromKafkaHeaders(h []kafkago.Header) []Header {
+	out := make([]Header, 0, len(h))
 	for _, header := range h {
-		out[header.Key] = string(header.Value)
+		out = append(out, Header{Key: header.Key, Value: header.Value})
 	}
 	return out
 }

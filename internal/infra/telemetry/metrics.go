@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	semconv "go.opentelemetry.io/otel/semconv/v1.40.0"
@@ -239,7 +240,12 @@ func (m *Metrics) ObserveConsumerLag(lag func(ctx context.Context) (int64, error
 
 			n, err := lag(ctx)
 			if err != nil {
-				return fmt.Errorf("read consumer lag: %w", err)
+				// The broker being down must not break the export of the other
+				// metrics: among them is tripgo.events.published{result="error"},
+				// the very signal that tells the broker is down. No point is
+				// reported instead of a fake zero.
+				otel.Handle(fmt.Errorf("read consumer lag: %w", err))
+				return nil
 			}
 			o.Observe(n)
 			return nil
@@ -322,7 +328,11 @@ func (m *Metrics) ObserveActiveTrips(count func(ctx context.Context) (int64, err
 
 			n, err := count(ctx)
 			if err != nil {
-				return fmt.Errorf("count active trips: %w", err)
+				// An error returned from a callback fails the whole collection
+				// and every metric of the service stops being exported. The
+				// source being down must cost one gauge, not all of them.
+				otel.Handle(fmt.Errorf("count active trips: %w", err))
+				return nil
 			}
 			o.Observe(n)
 			return nil

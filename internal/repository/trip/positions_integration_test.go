@@ -97,3 +97,22 @@ func TestTouchLastPosition_TripNotFound(t *testing.T) {
 	err := r.TouchLastPosition(context.Background(), uuid.New(), baseTime)
 	require.ErrorIs(t, err, domain.ErrTripNotFound)
 }
+
+func TestGetByID_ReturnsLastPositionAt(t *testing.T) {
+	r, pool := setup(t)
+	ctx := context.Background()
+	tr := newTrip(t)
+	testutil.CleanupTrips(t, pool, tr.ID)
+	require.NoError(t, r.Create(ctx, tr))
+
+	before, err := r.GetByID(ctx, tr.ID)
+	require.NoError(t, err)
+	require.Nil(t, before.LastPositionAt, "no position yet")
+
+	require.NoError(t, r.TouchLastPosition(ctx, tr.ID, baseTime))
+
+	after, err := r.GetByID(ctx, tr.ID)
+	require.NoError(t, err)
+	require.NotNil(t, after.LastPositionAt)
+	require.True(t, after.LastPositionAt.Equal(baseTime))
+}

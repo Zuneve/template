@@ -1,6 +1,6 @@
-// Package tripcommands handles the messages of trip.commands.v1: it turns a
-// CreateTripCommand into a trip, and sends what it cannot handle to the dead
-// letter topic.
+// Package tripcommands handles the messages of trip.commands.v1: Process turns
+// a CreateTripCommand into a trip, DeadLetter sends what could not be handled
+// to the dead letter topic.
 package tripcommands
 
 import (
@@ -49,23 +49,27 @@ func New(usecase usecase, dlq broker, dlqTopic string, metrics commandMetrics, l
 	}
 }
 
-// Handle deals with one message and returns nil whenever the message is
-// settled: a trip was created, the command was a repeat, or the message went
-// to the DLQ. The consumer commits the offset after nil. An error is returned
-// only when the message could not be put into the DLQ either: then the offset
-// must stay, or the message would be lost.
-//
-// There are no retries: a command that fails for any reason, a flickering
-// database included, goes to the DLQ at once. See the README, "Simplifications".
-func (h *Handler) Handle(ctx context.Context, msg kafka.Message) error {
+// invalidMessageError is a message that is not a command at all: not JSON, a
+// required field missing, an identifier that is not a UUID.
+type invalidMessageError struct{ err error }
+
+func (e *invalidMessageError) Error() string { return e.err.Error() }
+func (e *invalidMessageError) Unwrap() error { return e.err }
+
+// Process handles one command, once. nil means the command is settled: a trip
+// was created, or it was a repeat. An error means it could not be handled; the
+// consumer then passes the message to DeadLetter. Process is never repeated
+// for a message because of a failure: there are no retries, a command that
+// fails for any reason goes to the DLQ. See the README, "Simplifications".
+func (h *Handler) Process(ctx context.Context, msg kafka.Message) error {
 	in, err := decode(msg.Value)
 	if err != nil {
-		return h.deadLetter(ctx, msg, reasonInvalidMessage, err)
+		return &invalidMessageError{err: err}
 	}
 
 	out, err := h.usecase.Execute(ctx, in)
 	if err != nil {
-		return h.deadLetter(ctx, msg, reasonOf(err), err)
+		return err
 	}
 
 	if out.Duplicate {
@@ -79,19 +83,24 @@ func (h *Handler) Handle(ctx context.Context, msg kafka.Message) error {
 	return nil
 }
 
-// deadLetter sends the message to the DLQ as it came, with the headers that
-// tell where it came from and why it is there, and only then counts it.
-func (h *Handler) deadLetter(ctx context.Context, msg kafka.Message, reason string, cause error) error {
-	headers := make(map[string]string, len(msg.Headers)+6)
-	for k, v := range msg.Headers {
-		headers[k] = v
-	}
-	headers["dlq.reason"] = reason
-	headers["dlq.error"] = cause.Error()
-	headers["dlq.original_topic"] = msg.Topic
-	headers["dlq.original_partition"] = strconv.Itoa(msg.Partition)
-	headers["dlq.original_offset"] = strconv.FormatInt(msg.Offset, 10)
-	headers["dlq.occurred_at"] = h.now().UTC().Format(time.RFC3339)
+// DeadLetter sends the message to the DLQ as it came: the same key, value and
+// headers (with their duplicates and order), plus the dlq.* headers that tell
+// where it came from and why it is there. Only after the DLQ has accepted it
+// is the message counted. An error means the DLQ did not accept it, and the
+// consumer asks again: the message must not be lost.
+func (h *Handler) DeadLetter(ctx context.Context, msg kafka.Message, cause error) error {
+	reason := reasonOf(cause)
+
+	headers := make([]kafka.Header, 0, len(msg.Headers)+6)
+	headers = append(headers, msg.Headers...)
+	headers = append(headers,
+		kafka.NewHeader("dlq.reason", reason),
+		kafka.NewHeader("dlq.error", cause.Error()),
+		kafka.NewHeader("dlq.original_topic", msg.Topic),
+		kafka.NewHeader("dlq.original_partition", strconv.Itoa(msg.Partition)),
+		kafka.NewHeader("dlq.original_offset", strconv.FormatInt(msg.Offset, 10)),
+		kafka.NewHeader("dlq.occurred_at", h.now().UTC().Format(time.RFC3339)),
+	)
 
 	err := h.dlq.Publish(ctx, kafka.Message{
 		Topic:   h.dlqTopic,
@@ -100,13 +109,6 @@ func (h *Handler) deadLetter(ctx context.Context, msg kafka.Message, reason stri
 		Headers: headers,
 	})
 	if err != nil {
-		h.logger.ErrorContext(ctx, "send to DLQ failed, message stays uncommitted",
-			slog.String("reason", reason),
-			slog.String("topic", msg.Topic),
-			slog.Int("partition", msg.Partition),
-			slog.Int64("offset", msg.Offset),
-			slog.Any("error", err),
-		)
 		return err
 	}
 
@@ -123,8 +125,13 @@ func (h *Handler) deadLetter(ctx context.Context, msg kafka.Message, reason stri
 }
 
 func reasonOf(err error) string {
-	var validationErr *domain.ValidationError
+	var (
+		invalid       *invalidMessageError
+		validationErr *domain.ValidationError
+	)
 	switch {
+	case errors.As(err, &invalid):
+		return reasonInvalidMessage
 	case errors.As(err, &validationErr):
 		return reasonValidation
 	case errors.Is(err, domain.ErrDriverBusy):

@@ -203,7 +203,9 @@ func TestMetrics_ActiveTripsGauge(t *testing.T) {
 		var rm metricdata.ResourceMetrics
 		err := reader.Collect(context.Background(), &rm)
 
-		require.ErrorContains(t, err, "count active trips")
+		// A collection that returns an error is not exported by the periodic
+		// reader at all: no error here means the other metrics still go out.
+		require.NoError(t, err)
 		var names []string
 		for _, s := range rm.ScopeMetrics {
 			for _, mt := range s.Metrics {
@@ -270,18 +272,24 @@ func TestMetrics_ConsumerLag(t *testing.T) {
 	require.Equal(t, int64(42), gauge.DataPoints[0].Value)
 }
 
-func TestMetrics_ConsumerLagError_SkipsObservation(t *testing.T) {
+func TestMetrics_ConsumerLagError_DoesNotBreakTheExport(t *testing.T) {
 	m, reader := newMetrics(t)
-
 	require.NoError(t, m.ObserveConsumerLag(func(context.Context) (int64, error) { return 0, errors.New("broker down") }))
+	// The signal that the broker is down must reach Prometheus.
+	m.EventPublished(context.Background(), "trip.completed", "error")
 
 	var rm metricdata.ResourceMetrics
-	_ = reader.Collect(context.Background(), &rm) // the callback error is reported by the SDK
+	err := reader.Collect(context.Background(), &rm)
+
+	require.NoError(t, err, "an error from a callback would stop the export of every metric")
+	metrics := map[string]metricdata.Metrics{}
 	for _, scope := range rm.ScopeMetrics {
 		for _, mt := range scope.Metrics {
-			if mt.Name == "tripgo.consumer.lag" {
-				require.Empty(t, mt.Data.(metricdata.Gauge[int64]).DataPoints, "no point instead of a fake zero")
-			}
+			metrics[mt.Name] = mt
 		}
+	}
+	require.Contains(t, metrics, "tripgo.events.published")
+	if lag, ok := metrics["tripgo.consumer.lag"]; ok {
+		require.Empty(t, lag.Data.(metricdata.Gauge[int64]).DataPoints, "no point instead of a fake zero")
 	}
 }

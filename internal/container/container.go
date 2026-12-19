@@ -158,7 +158,7 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger, tel *telem
 		Topic:       cfg.Broker.CommandsTopic,
 		GroupID:     cfg.Broker.ConsumerGroup,
 		Concurrency: commandsConcurrency,
-	}, commands.Handle, logger, tel.TracerProvider(), tel.Propagator())
+	}, commands.Process, commands.DeadLetter, logger, tel.TracerProvider(), tel.Propagator())
 	savePosition := savepositionusecase.New(trips, trips, txManager, metrics, queue)
 	listPositions := listpositionsusecase.New(trips, trips)
 

@@ -255,20 +255,20 @@ func publish(t *testing.T, b testBroker, topic, key, value string) {
 	require.NoError(t, w.WriteMessages(t.Context(), kafkago.Message{Key: []byte(key), Value: []byte(value)}))
 }
 
-// readFrom reads the n-th (from 0) message of a one-partition topic.
-func readFrom(t *testing.T, b testBroker, topic string, n int) kafkago.Message {
+// readFirst reads the first message of a one-partition topic.
+func readFirst(t *testing.T, b testBroker, topic string) kafkago.Message {
 	t.Helper()
 
 	r := kafkago.NewReader(kafkago.ReaderConfig{
 		Brokers: b.brokers, Topic: topic, Partition: 0, MinBytes: 1, MaxBytes: 1 << 20, MaxWait: 100 * time.Millisecond,
 	})
 	defer func() { require.NoError(t, r.Close()) }()
-	require.NoError(t, r.SetOffset(int64(n)))
+	require.NoError(t, r.SetOffset(0))
 
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	m, err := r.ReadMessage(ctx)
-	require.NoError(t, err, "no message #%d in %s", n, topic)
+	require.NoError(t, err, "no message in %s", topic)
 	return m
 }
 
@@ -352,7 +352,7 @@ func TestConsumer_BrokenMessageGoesToDLQAndDoesNotBlockThePartition(t *testing.T
 	publish(t, b, b.commands, "same-key", `{"this is": not json`)
 	publish(t, b, b.commands, "same-key", commandBody(commandID, driverID))
 
-	dead := readFrom(t, b, b.dlq, 0)
+	dead := readFirst(t, b, b.dlq)
 	headers := headersOf(dead)
 	require.Equal(t, `{"this is": not json`, string(dead.Value), "the message goes as it came")
 	require.Equal(t, "same-key", string(dead.Key))
@@ -367,6 +367,23 @@ func TestConsumer_BrokenMessageGoesToDLQAndDoesNotBlockThePartition(t *testing.T
 		"the valid command behind the broken one must still be handled")
 }
 
+func TestConsumer_CommandWithoutIssuedAtGoesToDLQ(t *testing.T) {
+	push := newFakePush(t)
+	b := newTestBroker(t)
+	startContainerOn(t, push.URL, b)
+	commandID, driverID := uuid.New(), uuid.New()
+	cleanupCommand(t, commandID, driverID)
+
+	body := strings.Replace(commandBody(commandID, driverID), `,"issued_at":"2026-08-24T12:00:00Z"`, "", 1)
+	require.NotContains(t, body, "issued_at")
+	publish(t, b, b.commands, driverID.String(), body)
+
+	dead := readFirst(t, b, b.dlq)
+	require.Equal(t, "invalid_message", headersOf(dead)["dlq.reason"])
+	require.Contains(t, headersOf(dead)["dlq.error"], "issued_at")
+	require.Empty(t, tripsOf(t, driverID), "a command without issued_at must not create a trip")
+}
+
 func TestConsumer_BusyDriverIsAConflictAndGoesToDLQ(t *testing.T) {
 	push := newFakePush(t)
 	b := newTestBroker(t)
@@ -378,7 +395,7 @@ func TestConsumer_BusyDriverIsAConflictAndGoesToDLQ(t *testing.T) {
 	publish(t, b, b.commands, driverID.String(), commandBody(firstCommand, driverID))
 	publish(t, b, b.commands, driverID.String(), commandBody(secondCommand, driverID))
 
-	dead := readFrom(t, b, b.dlq, 0)
+	dead := readFirst(t, b, b.dlq)
 	require.Equal(t, "driver_busy", headersOf(dead)["dlq.reason"], "a new command for a busy driver is a conflict")
 	require.Len(t, tripsOf(t, driverID), 1)
 }
@@ -409,7 +426,7 @@ func TestProducer_FinishedTripPublishesEvent(t *testing.T) {
 	app.Handler().ServeHTTP(finish, httptest.NewRequest(http.MethodPost, "/api/v1/trips/"+tripID.String()+"/finish", nil))
 	require.Equal(t, http.StatusOK, finish.Code, finish.Body.String())
 
-	m := readFrom(t, b, b.events, 0)
+	m := readFirst(t, b, b.events)
 	headers := headersOf(m)
 	require.Equal(t, tripID.String(), string(m.Key))
 	require.Equal(t, "trip.completed", headers["event_type"])

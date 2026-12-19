@@ -96,10 +96,10 @@ func (p *Publisher) publish(ctx context.Context, trip domain.Trip) error {
 		Topic: p.topic,
 		Key:   []byte(trip.ID.String()),
 		Value: body,
-		Headers: map[string]string{
-			"event_type":   EventTripCompleted,
-			"event_id":     event.EventID.String(),
-			"content-type": contentTypeJSON,
+		Headers: []kafka.Header{
+			kafka.NewHeader("event_type", EventTripCompleted),
+			kafka.NewHeader("event_id", event.EventID.String()),
+			kafka.NewHeader("content-type", contentTypeJSON),
 		},
 	})
 }

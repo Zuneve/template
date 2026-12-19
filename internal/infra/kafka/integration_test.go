@@ -94,7 +94,16 @@ type consumerOpts struct {
 	concurrency int
 }
 
-func startConsumer(t *testing.T, tr tracing, o consumerOpts, h kafka.Handler) (stop func()) {
+func startConsumer(t *testing.T, tr tracing, o consumerOpts, h kafka.Process) (stop func()) {
+	t.Helper()
+
+	return startConsumerWithDLQ(t, tr, o, h, func(context.Context, kafka.Message, error) error {
+		t.Error("a message went to the dead letter handler")
+		return nil
+	})
+}
+
+func startConsumerWithDLQ(t *testing.T, tr tracing, o consumerOpts, h kafka.Process, dl kafka.DeadLetter) (stop func()) {
 	t.Helper()
 
 	if o.group == "" {
@@ -102,7 +111,7 @@ func startConsumer(t *testing.T, tr tracing, o consumerOpts, h kafka.Handler) (s
 	}
 	c := kafka.NewConsumer(kafka.ConsumerConfig{
 		Brokers: brokers(t), Topic: o.topic, GroupID: o.group, Concurrency: o.concurrency,
-	}, h, slog.New(slog.NewTextHandler(io.Discard, nil)), tr.provider, propagation.TraceContext{})
+	}, h, dl, slog.New(slog.NewTextHandler(io.Discard, nil)), tr.provider, propagation.TraceContext{})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -124,7 +133,7 @@ func startConsumer(t *testing.T, tr tracing, o consumerOpts, h kafka.Handler) (s
 	return stop
 }
 
-func publish(t *testing.T, p *kafka.Producer, topic, key, value string, headers map[string]string) {
+func publish(t *testing.T, p *kafka.Producer, topic, key, value string, headers ...kafka.Header) {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -158,15 +167,25 @@ func TestRoundTrip_KeyValueHeadersAndTrace(t *testing.T) {
 		return nil
 	})
 
-	publish(t, newProducer(t, tr), topic, "driver-1", `{"a":1}`, map[string]string{"event_type": "x"})
+	publish(t, newProducer(t, tr), topic, "driver-1", `{"a":1}`,
+		kafka.NewHeader("event_type", "x"), kafka.NewHeader("dup", "first"), kafka.NewHeader("dup", "second"))
 
 	select {
 	case m := <-got:
 		require.Equal(t, topic, m.Topic)
 		require.Equal(t, "driver-1", string(m.Key))
 		require.Equal(t, `{"a":1}`, string(m.Value))
-		require.Equal(t, "x", m.Headers["event_type"])
-		require.NotEmpty(t, m.Headers["traceparent"], "the trace context rides in a header")
+		eventType, _ := m.Header("event_type")
+		require.Equal(t, "x", eventType)
+		traceparent, _ := m.Header("traceparent")
+		require.NotEmpty(t, traceparent, "the trace context rides in a header")
+		var dups []string
+		for _, h := range m.Headers {
+			if h.Key == "dup" {
+				dups = append(dups, string(h.Value))
+			}
+		}
+		require.Equal(t, []string{"first", "second"}, dups, "a repeated header key survives the round trip")
 	case <-time.After(30 * time.Second):
 		t.Fatal("message was not consumed")
 	}
@@ -207,7 +226,7 @@ func TestPublish_SameKeySamePartition(t *testing.T) {
 	keys := []string{"a", "b", "c", "d", "e", "f"}
 	for i := range 4 {
 		for _, k := range keys {
-			publish(t, p, topic, k, string(rune('0'+i)), nil)
+			publish(t, p, topic, k, string(rune('0'+i)))
 		}
 	}
 
@@ -249,7 +268,7 @@ func TestConsumer_OrderInsidePartitionAndBoundedConcurrency(t *testing.T) {
 	keys := []string{"a", "b", "c", "d", "e", "f"}
 	for i := range 5 {
 		for _, k := range keys {
-			publish(t, p, topic, k, string(rune('0'+i)), nil)
+			publish(t, p, topic, k, string(rune('0'+i)))
 		}
 	}
 
@@ -276,7 +295,7 @@ func TestConsumer_CommitsAfterHandlerAndLagGoesToZero(t *testing.T) {
 
 	p := newProducer(t, tr)
 	for range 3 {
-		publish(t, p, topic, "same", "v", nil)
+		publish(t, p, topic, "same", "v")
 	}
 	waitFor(t, "the handler is holding the first message", func() bool { return started.Load() == 1 })
 	require.Equal(t, int64(3), lagOf(t, topic, group), "nothing is committed while the handler is busy")
@@ -285,22 +304,84 @@ func TestConsumer_CommitsAfterHandlerAndLagGoesToZero(t *testing.T) {
 	waitFor(t, "lag goes to zero", func() bool { return lagOf(t, topic, group) == 0 })
 }
 
-func TestConsumer_HandlerErrorKeepsOffsetAndRetries(t *testing.T) {
+func TestConsumer_FailedMessageGoesToDeadLetterAndIsNotProcessedAgain(t *testing.T) {
 	topic, tr := newTopic(t), newTracing(t)
-	const group = "retry-group"
-	var attempts atomic.Int32
-	startConsumer(t, tr, consumerOpts{topic: topic, group: group}, func(_ context.Context, _ kafka.Message) error {
-		if attempts.Add(1) == 1 {
-			return errors.New("dlq is down")
+	const group = "dlq-group"
+	var processed, attempts atomic.Int32
+	var gotCause atomic.Value
+	startConsumerWithDLQ(t, tr, consumerOpts{topic: topic, group: group},
+		func(context.Context, kafka.Message) error {
+			processed.Add(1)
+			return errors.New("cannot create the trip")
+		},
+		func(_ context.Context, _ kafka.Message, cause error) error {
+			gotCause.Store(cause.Error())
+			if attempts.Add(1) == 1 {
+				return errors.New("dlq is down")
+			}
+			return nil
+		})
+
+	publish(t, newProducer(t, tr), topic, "k", "v")
+
+	waitFor(t, "second delivery attempt", func() bool { return attempts.Load() >= 2 })
+	waitFor(t, "committed after the dead letter took it", func() bool { return lagOf(t, topic, group) == 0 })
+	require.Equal(t, int32(2), attempts.Load(), "the dead letter is asked again until it accepts")
+	require.Equal(t, int32(1), processed.Load(), "the command itself is processed once, never retried")
+	require.Equal(t, "cannot create the trip", gotCause.Load())
+}
+
+func TestConsumer_BusyPartitionDoesNotHoldTheOthers(t *testing.T) {
+	topic, tr := newTopic(t), newTracing(t)
+	balancer := &kafkago.Hash{}
+	partitionOf := func(key string) int {
+		return balancer.Balance(kafkago.Message{Key: []byte(key)}, 0, 1, 2)
+	}
+
+	// Many more messages for one partition than any buffer would hold, and a
+	// few for the others.
+	const blockedPartition = 0
+	var blockedKeys, otherKeys []string
+	for i := 0; len(blockedKeys) < 40 || len(otherKeys) < 8; i++ {
+		key := "key-" + string(rune('a'+i%26)) + "-" + uuid.NewString()[:8]
+		switch {
+		case partitionOf(key) == blockedPartition && len(blockedKeys) < 40:
+			blockedKeys = append(blockedKeys, key)
+		case partitionOf(key) != blockedPartition && len(otherKeys) < 8:
+			otherKeys = append(otherKeys, key)
 		}
+	}
+
+	release := make(chan struct{})
+	var blockedStarted, otherDone, blockedDone atomic.Int32
+	startConsumer(t, tr, consumerOpts{topic: topic, concurrency: 3}, func(_ context.Context, m kafka.Message) error {
+		if m.Partition == blockedPartition {
+			blockedStarted.Add(1)
+			<-release
+			blockedDone.Add(1)
+			return nil
+		}
+		otherDone.Add(1)
 		return nil
 	})
 
-	publish(t, newProducer(t, tr), topic, "k", "v", nil)
+	p := newProducer(t, tr)
+	for _, k := range blockedKeys {
+		publish(t, p, topic, k, "v")
+	}
+	waitFor(t, "the blocked partition is stuck on its first message", func() bool { return blockedStarted.Load() == 1 })
+	for _, k := range otherKeys {
+		publish(t, p, topic, k, "v")
+	}
 
-	waitFor(t, "second attempt", func() bool { return attempts.Load() >= 2 })
-	waitFor(t, "committed after success", func() bool { return lagOf(t, topic, group) == 0 })
-	require.Equal(t, int32(2), attempts.Load())
+	waitFor(t, "the other partitions are handled while one is stuck", func() bool {
+		return int(otherDone.Load()) == len(otherKeys)
+	})
+	require.Equal(t, int32(0), blockedDone.Load(), "the stuck partition really is stuck")
+	require.Equal(t, int32(1), blockedStarted.Load(), "and it handles its messages one at a time")
+
+	close(release)
+	waitFor(t, "the stuck partition catches up", func() bool { return int(blockedDone.Load()) == len(blockedKeys) })
 }
 
 func TestConsumer_ShutdownFinishesCurrentMessage(t *testing.T) {
@@ -316,8 +397,8 @@ func TestConsumer_ShutdownFinishesCurrentMessage(t *testing.T) {
 	})
 
 	p := newProducer(t, tr)
-	publish(t, p, topic, "k", "first", nil)
-	publish(t, p, topic, "k", "second", nil)
+	publish(t, p, topic, "k", "first")
+	publish(t, p, topic, "k", "second")
 	<-started
 
 	stop()

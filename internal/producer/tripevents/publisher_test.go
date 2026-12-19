@@ -54,8 +54,8 @@ func TestTripCompleted_FormsTheMessage(t *testing.T) {
 	require.Equal(t, "trip.events.v1", got.Topic)
 	require.Equal(t, tripID.String(), string(got.Key), "the key is the trip id")
 
-	require.Equal(t, "trip.completed", got.Headers["event_type"])
-	require.Equal(t, "application/json", got.Headers["content-type"])
+	require.Equal(t, "trip.completed", header(t, got, "event_type"))
+	require.Equal(t, "application/json", header(t, got, "content-type"))
 
 	var body map[string]any
 	require.NoError(t, json.Unmarshal(got.Value, &body))
@@ -68,7 +68,7 @@ func TestTripCompleted_FormsTheMessage(t *testing.T) {
 	require.Equal(t, "2026-08-24T12:18:00Z", body["finished_at"])
 	require.NotEmpty(t, body["occurred_at"])
 
-	eventID, err := uuid.Parse(got.Headers["event_id"])
+	eventID, err := uuid.Parse(header(t, got, "event_id"))
 	require.NoError(t, err, "event_id is a UUID")
 	require.Equal(t, eventID.String(), body["event_id"], "the header and the body carry the same id")
 }
@@ -77,7 +77,7 @@ func TestTripCompleted_EveryEventHasItsOwnID(t *testing.T) {
 	p, b, m := newPublisher(t)
 	var ids []string
 	b.EXPECT().Publish(gomock.Any(), gomock.Any()).Times(2).DoAndReturn(func(_ context.Context, msg kafka.Message) error {
-		ids = append(ids, msg.Headers["event_id"])
+		ids = append(ids, header(t, msg, "event_id"))
 		return nil
 	})
 	m.EXPECT().EventPublished(gomock.Any(), gomock.Any(), gomock.Any()).Times(2)
@@ -121,4 +121,12 @@ func TestTripCompleted_TripWithoutFinishTime(t *testing.T) {
 	trip.FinishedAt = nil
 
 	require.Error(t, p.TripCompleted(context.Background(), trip))
+}
+
+func header(t *testing.T, m kafka.Message, key string) string {
+	t.Helper()
+
+	v, ok := m.Header(key)
+	require.True(t, ok, "header %s is missing", key)
+	return v
 }

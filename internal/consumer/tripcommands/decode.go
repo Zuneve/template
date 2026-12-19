@@ -35,6 +35,7 @@ type point struct {
 // field present, identifiers that are UUIDs. Unknown fields are ignored, so
 // the producer can add fields without breaking us. What is left to the
 // business rules (coordinate ranges, price) is checked by the usecase.
+// Every field of the contract is required, issued_at included.
 func decode(data []byte) (createusecase.Input, error) {
 	if len(bytes.TrimSpace(data)) == 0 {
 		return createusecase.Input{}, errors.New("message body is empty")
@@ -67,6 +68,11 @@ func decode(data []byte) (createusecase.Input, error) {
 	}
 	if c.Price == nil {
 		return createusecase.Input{}, errors.New("price is required")
+	}
+	// issued_at is part of the command contract. The usecase does not use it,
+	// but a message without it is not a command we agreed on.
+	if c.IssuedAt == nil {
+		return createusecase.Input{}, errors.New("issued_at is required")
 	}
 
 	return createusecase.Input{

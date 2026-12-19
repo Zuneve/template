@@ -14,8 +14,7 @@ import (
 )
 
 // Trip converts a domain trip to its protobuf form. Times are UTC; a missing
-// finish time stays nil. last_position_at is not filled: the domain trip does
-// not carry it, and HTTP does not return it either.
+// finish time or last position time stays nil.
 func Trip(t domain.Trip) *tripv1.Trip {
 	return &tripv1.Trip{
 		Id:         t.ID.String(),
@@ -27,6 +26,8 @@ func Trip(t domain.Trip) *tripv1.Trip {
 		Status:     Status(t.Status),
 		StartedAt:  timestamp(t.StartedAt),
 		FinishedAt: timestampPtr(t.FinishedAt),
+
+		LastPositionAt: timestampPtr(t.LastPositionAt),
 	}
 }
 
