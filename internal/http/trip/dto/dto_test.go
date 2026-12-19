@@ -49,6 +49,23 @@ func TestTrip(t *testing.T) {
 	})
 }
 
+func TestTrip_LastPositionAt(t *testing.T) {
+	moscow := time.FixedZone("MSK", 3*60*60)
+	last := time.Date(2026, 10, 1, 12, 30, 0, 0, moscow)
+
+	t.Run("set: UTC", func(t *testing.T) {
+		got := dto.Trip(domain.Trip{StartedAt: last, LastPositionAt: &last})
+
+		require.NotNil(t, got.LastPositionAt)
+		require.Equal(t, time.UTC, got.LastPositionAt.Location())
+		require.True(t, got.LastPositionAt.Equal(last))
+	})
+
+	t.Run("no position yet: nil", func(t *testing.T) {
+		require.Nil(t, dto.Trip(domain.Trip{StartedAt: last}).LastPositionAt)
+	})
+}
+
 func TestPosition(t *testing.T) {
 	moscow := time.FixedZone("MSK", 3*60*60)
 	recorded := time.Date(2026, 8, 24, 15, 0, 5, 0, moscow)

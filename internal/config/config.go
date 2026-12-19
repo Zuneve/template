@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -33,16 +34,41 @@ type PositionsConfig struct {
 	QueueSize     int
 }
 
+type GRPCConfig struct {
+	Addr string
+}
+
+// Push transports: how the service reaches the Push Service.
+const (
+	PushTransportGRPC = "grpc"
+	PushTransportHTTP = "http"
+)
+
 type PushConfig struct {
+	// Transport is PushTransportGRPC (default) or PushTransportHTTP.
+	Transport      string
 	URL            string
+	GRPCAddr       string
 	RequestTimeout time.Duration
+}
+
+// BrokerConfig describes the Kafka-compatible broker: where it is, which
+// topics the service writes to and reads from, and the consumer group.
+type BrokerConfig struct {
+	Brokers          []string
+	EventsTopic      string
+	CommandsTopic    string
+	CommandsDLQTopic string
+	ConsumerGroup    string
 }
 
 type Config struct {
 	HTTP            HTTPConfig
+	GRPC            GRPCConfig
 	Database        DatabaseConfig
 	Positions       PositionsConfig
 	Push            PushConfig
+	Broker          BrokerConfig
 	LogLevel        slog.Level
 	ShutdownTimeout time.Duration
 }
@@ -56,6 +82,9 @@ func Load() (Config, error) {
 	cfg := Config{
 		HTTP: HTTPConfig{
 			Addr: l.string("HTTP_ADDR"),
+		},
+		GRPC: GRPCConfig{
+			Addr: l.string("GRPC_ADDR"),
 		},
 		Database: DatabaseConfig{
 			URL:             l.string("DATABASE_URL"),
@@ -72,8 +101,17 @@ func Load() (Config, error) {
 			QueueSize:     l.int("POSITION_QUEUE_SIZE"),
 		},
 		Push: PushConfig{
+			Transport:      l.optionalString("PUSH_TRANSPORT", PushTransportGRPC),
 			URL:            l.string("PUSH_HTTP_URL"),
+			GRPCAddr:       l.string("PUSH_GRPC_ADDR"),
 			RequestTimeout: l.duration("PUSH_REQUEST_TIMEOUT"),
+		},
+		Broker: BrokerConfig{
+			Brokers:          l.list("BROKER_BROKERS"),
+			EventsTopic:      l.string("TRIP_EVENTS_TOPIC"),
+			CommandsTopic:    l.string("TRIP_COMMANDS_TOPIC"),
+			CommandsDLQTopic: l.string("TRIP_COMMANDS_DLQ_TOPIC"),
+			ConsumerGroup:    l.string("CONSUMER_GROUP"),
 		},
 		LogLevel:        l.logLevel("LOG_LEVEL"),
 		ShutdownTimeout: l.duration("SHUTDOWN_TIMEOUT"),
@@ -110,6 +148,9 @@ func Load() (Config, error) {
 			l.fail(fmt.Errorf("PUSH_HTTP_URL must be an absolute http(s) URL, got %q", cfg.Push.URL))
 		}
 	}
+	if cfg.Push.Transport != PushTransportGRPC && cfg.Push.Transport != PushTransportHTTP {
+		l.fail(fmt.Errorf("PUSH_TRANSPORT must be %q or %q, got %q", PushTransportGRPC, PushTransportHTTP, cfg.Push.Transport))
+	}
 	if cfg.Push.RequestTimeout <= 0 {
 		l.fail(fmt.Errorf("PUSH_REQUEST_TIMEOUT must be positive"))
 	}
@@ -141,6 +182,26 @@ func (l *loader) string(key string) string {
 		l.fail(fmt.Errorf("%s is required", key))
 	}
 	return v
+}
+
+// optionalString is the one variable that may be absent: it has a default.
+func (l *loader) optionalString(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+// list reads a comma-separated variable, trimming blanks and dropping empty items.
+func (l *loader) list(key string) []string {
+	v := l.string(key)
+	var items []string
+	for _, item := range strings.Split(v, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			items = append(items, item)
+		}
+	}
+	return items
 }
 
 func (l *loader) duration(key string) time.Duration {

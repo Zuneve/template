@@ -28,6 +28,9 @@ type Trip struct {
 	Status     Status
 	StartedAt  time.Time
 	FinishedAt *time.Time
+	// LastPositionAt is when the device recorded the freshest position of the
+	// trip, nil until the first one. It is what the stale-trip scanner reads.
+	LastPositionAt *time.Time
 }
 
 type NewParams struct {

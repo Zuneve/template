@@ -9,11 +9,7 @@ import (
 )
 
 func Trip(t domain.Trip) api.Trip {
-	var finishedAt *time.Time
-	if t.FinishedAt != nil {
-		utc := t.FinishedAt.UTC()
-		finishedAt = &utc
-	}
+	finishedAt := utcPtr(t.FinishedAt)
 
 	return api.Trip{
 		Id:         t.ID,
@@ -25,7 +21,17 @@ func Trip(t domain.Trip) api.Trip {
 		Status:     api.TripStatus(t.Status),
 		StartedAt:  t.StartedAt.UTC(),
 		FinishedAt: finishedAt,
+
+		LastPositionAt: utcPtr(t.LastPositionAt),
 	}
+}
+
+func utcPtr(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	utc := t.UTC()
+	return &utc
 }
 
 func Position(p domain.Position) api.TripPosition {

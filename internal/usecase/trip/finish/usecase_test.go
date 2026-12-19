@@ -1,9 +1,9 @@
 package finish_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
-	"io"
 	"log/slog"
 	"testing"
 
@@ -26,6 +26,8 @@ type fixture struct {
 	history *MockhistoryRepository
 	tx      *MocktxManager
 	metrics *MocktripMetrics
+	events  *MockeventPublisher
+	logs    *bytes.Buffer
 	usecase *finish.Usecase
 }
 
@@ -38,12 +40,14 @@ func newFixture(t *testing.T) *fixture {
 		history: NewMockhistoryRepository(ctrl),
 		tx:      NewMocktxManager(ctrl),
 		metrics: NewMocktripMetrics(ctrl),
+		events:  NewMockeventPublisher(ctrl),
+		logs:    &bytes.Buffer{},
 	}
 	f.tx.EXPECT().Do(gomock.Any(), gomock.Any()).
 		DoAndReturn(func(ctx context.Context, fn func(context.Context) error) error {
 			return fn(ctx)
 		}).AnyTimes()
-	f.usecase = finish.New(f.trips, f.history, f.tx, f.metrics, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	f.usecase = finish.New(f.trips, f.history, f.tx, f.metrics, f.events, slog.New(slog.NewJSONHandler(f.logs, nil)))
 	return f
 }
 
@@ -70,6 +74,12 @@ func TestExecute_FinishesActiveTrip(t *testing.T) {
 			return nil
 		})
 	f.metrics.EXPECT().TripCompleted(gomock.Any())
+	f.events.EXPECT().TripCompleted(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ context.Context, trip domain.Trip) error {
+			require.Equal(t, tripID, trip.ID)
+			require.Equal(t, domain.StatusCompleted, trip.Status, "the event is about the completed trip")
+			return nil
+		})
 
 	trip, err := f.usecase.Execute(t.Context(), tripID)
 
@@ -77,6 +87,22 @@ func TestExecute_FinishesActiveTrip(t *testing.T) {
 	require.Equal(t, tripID, trip.ID)
 	require.Equal(t, domain.StatusCompleted, trip.Status)
 	require.NotNil(t, trip.FinishedAt)
+}
+
+func TestExecute_PublishFailureDoesNotFailTheFinish(t *testing.T) {
+	f := newFixture(t)
+	f.trips.EXPECT().GetByIDForUpdate(gomock.Any(), tripID).Return(tripWithStatus(domain.StatusActive), nil)
+	f.trips.EXPECT().Update(gomock.Any(), gomock.Any()).Return(nil)
+	f.history.EXPECT().AddStatusHistory(gomock.Any(), gomock.Any()).Return(nil)
+	f.metrics.EXPECT().TripCompleted(gomock.Any())
+	f.events.EXPECT().TripCompleted(gomock.Any(), gomock.Any()).Return(errBoom)
+
+	trip, err := f.usecase.Execute(t.Context(), tripID)
+
+	require.NoError(t, err, "the trip is completed, the client must get 200")
+	require.Equal(t, domain.StatusCompleted, trip.Status)
+	require.Contains(t, f.logs.String(), `"level":"ERROR"`, "the lost event is logged as an error")
+	require.Contains(t, f.logs.String(), "the event is lost")
 }
 
 func TestExecute_Errors(t *testing.T) {
@@ -120,7 +146,7 @@ func TestExecute_Errors(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			f := newFixture(t) // TripCompleted is not expected: a failed finish is not counted
+			f := newFixture(t) // neither the metric nor the event is expected: a failed finish is not announced
 			tt.setup(f)
 
 			trip, err := f.usecase.Execute(t.Context(), tripID)

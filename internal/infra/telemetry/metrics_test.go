@@ -203,7 +203,9 @@ func TestMetrics_ActiveTripsGauge(t *testing.T) {
 		var rm metricdata.ResourceMetrics
 		err := reader.Collect(context.Background(), &rm)
 
-		require.ErrorContains(t, err, "count active trips")
+		// A collection that returns an error is not exported by the periodic
+		// reader at all: no error here means the other metrics still go out.
+		require.NoError(t, err)
 		var names []string
 		for _, s := range rm.ScopeMetrics {
 			for _, mt := range s.Metrics {
@@ -212,4 +214,82 @@ func TestMetrics_ActiveTripsGauge(t *testing.T) {
 		}
 		require.Contains(t, names, "tripgo.trips.created")
 	})
+}
+
+func TestMetrics_RPCDuration(t *testing.T) {
+	m, reader := newMetrics(t)
+	ctx := context.Background()
+	const method = "/tripgo.trip.v1.TripService/GetTrip"
+
+	m.RPCServerFinished(ctx, method, 5, 20*time.Millisecond)
+	m.RPCClientFinished(ctx, "/tripgo.push.v1.PushService/SendPush", 14, 40*time.Millisecond)
+
+	metrics := collect(t, reader)
+
+	server := metrics["rpc.server.duration"].Data.(metricdata.Histogram[float64])
+	require.Len(t, server.DataPoints, 1)
+	require.Equal(t, uint64(1), server.DataPoints[0].Count)
+	got := map[string]string{}
+	for _, kv := range server.DataPoints[0].Attributes.ToSlice() {
+		got[string(kv.Key)] = kv.Value.String()
+	}
+	require.Equal(t, map[string]string{"rpc.method": method, "rpc.grpc.status_code": "5"}, got)
+
+	client := metrics["rpc.client.duration"].Data.(metricdata.Histogram[float64])
+	require.Len(t, client.DataPoints, 1)
+}
+
+func TestMetrics_Messaging(t *testing.T) {
+	m, reader := newMetrics(t)
+	ctx := context.Background()
+
+	m.MessagingPublishFinished(ctx, "trip.events.v1", 15*time.Millisecond)
+	m.EventPublished(ctx, "trip.completed", "ok")
+	m.EventPublished(ctx, "trip.completed", "error")
+	m.CommandConsumed(ctx, "duplicate")
+
+	metrics := collect(t, reader)
+
+	publish := metrics["messaging.publish.duration"].Data.(metricdata.Histogram[float64])
+	require.Len(t, publish.DataPoints, 1)
+	require.Equal(t, map[string]string{"messaging.destination.name": "trip.events.v1"},
+		attrs(publish.DataPoints[0].Attributes))
+
+	events := metrics["tripgo.events.published"].Data.(metricdata.Sum[int64])
+	require.Len(t, events.DataPoints, 2, "ok and error are separate series")
+
+	commands := metrics["tripgo.commands.consumed"].Data.(metricdata.Sum[int64])
+	require.Len(t, commands.DataPoints, 1)
+	require.Equal(t, map[string]string{"result": "duplicate"}, attrs(commands.DataPoints[0].Attributes))
+}
+
+func TestMetrics_ConsumerLag(t *testing.T) {
+	m, reader := newMetrics(t)
+
+	require.NoError(t, m.ObserveConsumerLag(func(context.Context) (int64, error) { return 42, nil }))
+	gauge := collect(t, reader)["tripgo.consumer.lag"].Data.(metricdata.Gauge[int64])
+	require.Len(t, gauge.DataPoints, 1)
+	require.Equal(t, int64(42), gauge.DataPoints[0].Value)
+}
+
+func TestMetrics_ConsumerLagError_DoesNotBreakTheExport(t *testing.T) {
+	m, reader := newMetrics(t)
+	require.NoError(t, m.ObserveConsumerLag(func(context.Context) (int64, error) { return 0, errors.New("broker down") }))
+	// The signal that the broker is down must reach Prometheus.
+	m.EventPublished(context.Background(), "trip.completed", "error")
+
+	var rm metricdata.ResourceMetrics
+	err := reader.Collect(context.Background(), &rm)
+
+	require.NoError(t, err, "an error from a callback would stop the export of every metric")
+	metrics := map[string]metricdata.Metrics{}
+	for _, scope := range rm.ScopeMetrics {
+		for _, mt := range scope.Metrics {
+			metrics[mt.Name] = mt
+		}
+	}
+	require.Contains(t, metrics, "tripgo.events.published")
+	if lag, ok := metrics["tripgo.consumer.lag"]; ok {
+		require.Empty(t, lag.Data.(metricdata.Gauge[int64]).DataPoints, "no point instead of a fake zero")
+	}
 }
