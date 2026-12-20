@@ -147,7 +147,7 @@ func Load() (Config, error) {
 			URL:            l.string("PUSH_HTTP_URL"),
 			GRPCAddr:       l.string("PUSH_GRPC_ADDR"),
 			RequestTimeout: l.duration("PUSH_REQUEST_TIMEOUT"),
-			TaskBudget:     l.duration("PUSH_TASK_BUDGET"),
+			TaskBudget:     l.optionalDuration("PUSH_TASK_BUDGET", 3*time.Second),
 			Retry: RetryConfig{
 				MaxAttempts:       l.int("PUSH_RETRY_MAX_ATTEMPTS"),
 				BackoffInitial:    l.duration("PUSH_BACKOFF_INITIAL"),
@@ -158,9 +158,9 @@ func Load() (Config, error) {
 			RateLimitRPS:   l.float("PUSH_RATE_LIMIT_RPS"),
 			RateLimitBurst: l.int("PUSH_RATE_LIMIT_BURST"),
 			Breaker: BreakerConfig{
-				Failures:          l.int("PUSH_BREAKER_FAILURES"),
-				OpenTimeout:       l.duration("PUSH_BREAKER_OPEN_TIMEOUT"),
-				HalfOpenSuccesses: l.int("PUSH_BREAKER_HALF_OPEN_SUCCESSES"),
+				Failures:          l.optionalInt("PUSH_BREAKER_FAILURES", 5),
+				OpenTimeout:       l.optionalDuration("PUSH_BREAKER_OPEN_TIMEOUT", 10*time.Second),
+				HalfOpenSuccesses: l.optionalInt("PUSH_BREAKER_HALF_OPEN_SUCCESSES", 2),
 			},
 		},
 		Broker: BrokerConfig{
@@ -170,19 +170,19 @@ func Load() (Config, error) {
 			CommandsDLQTopic: l.string("TRIP_COMMANDS_DLQ_TOPIC"),
 			ConsumerGroup:    l.string("CONSUMER_GROUP"),
 			EventsRetry: RetryConfig{
-				MaxAttempts:       l.int("EVENTS_RETRY_MAX_ATTEMPTS"),
-				BackoffInitial:    l.duration("EVENTS_BACKOFF_INITIAL"),
-				BackoffMax:        l.duration("EVENTS_BACKOFF_MAX"),
-				BackoffMultiplier: l.float("EVENTS_BACKOFF_MULTIPLIER"),
-				BackoffJitter:     l.float("EVENTS_BACKOFF_JITTER"),
+				MaxAttempts:       l.optionalInt("EVENTS_RETRY_MAX_ATTEMPTS", 3),
+				BackoffInitial:    l.optionalDuration("EVENTS_BACKOFF_INITIAL", 50*time.Millisecond),
+				BackoffMax:        l.optionalDuration("EVENTS_BACKOFF_MAX", 500*time.Millisecond),
+				BackoffMultiplier: l.optionalFloat("EVENTS_BACKOFF_MULTIPLIER", 2),
+				BackoffJitter:     l.optionalFloat("EVENTS_BACKOFF_JITTER", 0.2),
 			},
-			EventsPublishBudget: l.duration("EVENTS_PUBLISH_BUDGET"),
+			EventsPublishBudget: l.optionalDuration("EVENTS_PUBLISH_BUDGET", 2*time.Second),
 		},
 		Cache: CacheConfig{
 			Shards:          l.int("CACHE_SHARDS"),
 			TTL:             l.duration("CACHE_TTL"),
 			MaxEntries:      l.int("CACHE_MAX_ENTRIES"),
-			CleanupInterval: l.duration("CACHE_CLEANUP_INTERVAL"),
+			CleanupInterval: l.optionalDuration("CACHE_CLEANUP_INTERVAL", 10*time.Second),
 		},
 		LogLevel:        l.logLevel("LOG_LEVEL"),
 		ShutdownTimeout: l.duration("SHUTDOWN_TIMEOUT"),
@@ -360,6 +360,29 @@ func (l *loader) int(key string) int {
 		return 0
 	}
 	return n
+}
+
+// optionalDuration, optionalInt and optionalFloat read variables that may be
+// absent: they have a default. A value that is present must still be valid.
+func (l *loader) optionalDuration(key string, def time.Duration) time.Duration {
+	if os.Getenv(key) == "" {
+		return def
+	}
+	return l.duration(key)
+}
+
+func (l *loader) optionalInt(key string, def int) int {
+	if os.Getenv(key) == "" {
+		return def
+	}
+	return l.int(key)
+}
+
+func (l *loader) optionalFloat(key string, def float64) float64 {
+	if os.Getenv(key) == "" {
+		return def
+	}
+	return l.float(key)
 }
 
 func (l *loader) float(key string) float64 {

@@ -217,17 +217,37 @@ func TestLoad_Lab5Settings(t *testing.T) {
 }
 
 func TestLoad_MissingLab5Settings(t *testing.T) {
+	// What the lab environment puts into .env is required.
 	for _, key := range []string{
-		keyPushTaskBudget, keyPushRetryMaxAttempts, "PUSH_BACKOFF_INITIAL", keyPushBackoffMax, keyPushBackoffMultiplier,
-		keyPushBackoffJitter, keyPushRateLimitRps, keyPushRateLimitBurst, keyPushBreakerFailures,
-		"PUSH_BREAKER_OPEN_TIMEOUT", "PUSH_BREAKER_HALF_OPEN_SUCCESSES", keyEventsRetryMaxAttempts,
-		keyEventsPublishBudget, keyCacheShards, keyCacheTtl, keyCacheMaxEntries, "CACHE_CLEANUP_INTERVAL",
+		keyPushRetryMaxAttempts, "PUSH_BACKOFF_INITIAL", keyPushBackoffMax, keyPushBackoffMultiplier, keyPushBackoffJitter,
+		keyPushRateLimitRps, keyPushRateLimitBurst, keyCacheShards, keyCacheTtl, keyCacheMaxEntries,
 	} {
 		t.Run(key, func(t *testing.T) {
 			_, err := load(t, map[string]string{key: ""})
 			require.ErrorContains(t, err, key+" is required")
 		})
 	}
+}
+
+func TestLoad_Lab5ExtrasHaveDefaults(t *testing.T) {
+	// The lab environment does not know these: the service must start without them.
+	absent := map[string]string{}
+	for _, key := range []string{
+		keyPushTaskBudget, keyPushBreakerFailures, "PUSH_BREAKER_OPEN_TIMEOUT", "PUSH_BREAKER_HALF_OPEN_SUCCESSES",
+		keyEventsRetryMaxAttempts, "EVENTS_BACKOFF_INITIAL", "EVENTS_BACKOFF_MAX", "EVENTS_BACKOFF_MULTIPLIER",
+		"EVENTS_BACKOFF_JITTER", keyEventsPublishBudget, "CACHE_CLEANUP_INTERVAL",
+	} {
+		absent[key] = ""
+	}
+
+	cfg, err := load(t, absent)
+
+	require.NoError(t, err)
+	require.Equal(t, 3*time.Second, cfg.Push.TaskBudget)
+	require.Equal(t, config.BreakerConfig{Failures: 5, OpenTimeout: 10 * time.Second, HalfOpenSuccesses: 2}, cfg.Push.Breaker)
+	require.Equal(t, 3, cfg.Broker.EventsRetry.MaxAttempts)
+	require.Equal(t, 2*time.Second, cfg.Broker.EventsPublishBudget)
+	require.Equal(t, 10*time.Second, cfg.Cache.CleanupInterval)
 }
 
 func TestLoad_InvalidLab5Settings(t *testing.T) {

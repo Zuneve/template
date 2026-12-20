@@ -63,18 +63,18 @@ Compose поднимает `postgres` (с healthcheck на `pg_isready`), зат
 | `PUSH_HTTP_URL` | базовый адрес Push Service по HTTP (абсолютный `http(s)://…`) |
 | `PUSH_GRPC_ADDR` | адрес Push Service по gRPC (`host:port`) |
 | `PUSH_REQUEST_TIMEOUT` | таймаут одной попытки вызова в Push Service, для обоих транспортов |
-| `PUSH_TASK_BUDGET` | общий бюджет задачи: все попытки и паузы между ними (не меньше `PUSH_REQUEST_TIMEOUT`) |
+| `PUSH_TASK_BUDGET` | общий бюджет задачи: все попытки и паузы между ними (не меньше `PUSH_REQUEST_TIMEOUT`); необязательная, по умолчанию `3s` |
 | `PUSH_RETRY_MAX_ATTEMPTS` | число вызовов Push Service на задачу, включая первый |
 | `PUSH_BACKOFF_INITIAL` / `PUSH_BACKOFF_MAX` | первая пауза и потолок паузы |
 | `PUSH_BACKOFF_MULTIPLIER` / `PUSH_BACKOFF_JITTER` | во сколько раз растёт пауза и разброс ±доля |
 | `PUSH_RATE_LIMIT_RPS` / `PUSH_RATE_LIMIT_BURST` | лимит частоты вызовов в Push Service: токенов в секунду и размер корзины |
-| `PUSH_BREAKER_FAILURES` | ★ сколько неудач подряд открывают circuit breaker |
-| `PUSH_BREAKER_OPEN_TIMEOUT` | ★ пауза в open до пробных вызовов |
-| `PUSH_BREAKER_HALF_OPEN_SUCCESSES` | ★ сколько пробных вызовов пускаем и сколько успехов закрывают брейкер |
-| `EVENTS_RETRY_MAX_ATTEMPTS`, `EVENTS_BACKOFF_*` | то же для публикации событий в брокер |
-| `EVENTS_PUBLISH_BUDGET` | общий бюджет публикации события со всеми попытками |
+| `PUSH_BREAKER_FAILURES` | ★ сколько неудач подряд открывают circuit breaker; необязательная, по умолчанию `5` |
+| `PUSH_BREAKER_OPEN_TIMEOUT` | ★ пауза в open до пробных вызовов; по умолчанию `10s` |
+| `PUSH_BREAKER_HALF_OPEN_SUCCESSES` | ★ сколько пробных вызовов пускаем и сколько успехов закрывают брейкер; по умолчанию `2` |
+| `EVENTS_RETRY_MAX_ATTEMPTS`, `EVENTS_BACKOFF_*` | то же для публикации событий в брокер; необязательные, по умолчанию `3`, `50ms`, `500ms`, `2.0`, `0.2` |
+| `EVENTS_PUBLISH_BUDGET` | общий бюджет публикации события со всеми попытками; по умолчанию `2s` |
 | `CACHE_SHARDS` / `CACHE_MAX_ENTRIES` | число шардов кеша поездок и его общая вместимость |
-| `CACHE_TTL` / `CACHE_CLEANUP_INTERVAL` | время жизни записи и период фоновой очистки |
+| `CACHE_TTL` / `CACHE_CLEANUP_INTERVAL` | время жизни записи и период фоновой очистки (вторая необязательная, по умолчанию `10s`) |
 | `GRPC_ADDR` | адрес, на котором слушает gRPC-сервер (`:9091`) |
 | `BROKER_BROKERS` | адреса брокера через запятую |
 | `TRIP_EVENTS_TOPIC` | топик событий о поездках (`trip.events.v1`) |
