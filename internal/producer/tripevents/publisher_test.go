@@ -13,6 +13,8 @@ import (
 
 	domain "github.com/Zuneve/template/internal/domain/trip"
 	"github.com/Zuneve/template/internal/infra/kafka"
+	"github.com/Zuneve/template/internal/infra/resilience"
+	"github.com/Zuneve/template/internal/infra/resilience/clocktest"
 	"github.com/Zuneve/template/internal/producer/tripevents"
 )
 
@@ -32,12 +34,29 @@ func completedTrip() domain.Trip {
 	}
 }
 
+var errDown = errors.New("broker down")
+
 func newPublisher(t *testing.T) (*tripevents.Publisher, *Mockbroker, *MockeventMetrics) {
+	t.Helper()
+
+	p, b, m, _ := newPublisherWithClock(t)
+	return p, b, m
+}
+
+func newPublisherWithClock(t *testing.T) (*tripevents.Publisher, *Mockbroker, *MockeventMetrics, *clocktest.Clock) {
 	t.Helper()
 
 	ctrl := gomock.NewController(t)
 	b, m := NewMockbroker(ctrl), NewMockeventMetrics(ctrl)
-	return tripevents.New(b, "trip.events.v1", m), b, m
+	clock := clocktest.New(time.Now())
+	retry, err := resilience.NewRetrier(
+		resilience.BackoffConfig{MaxAttempts: 3, Initial: 50 * time.Millisecond, Max: time.Second, Multiplier: 2},
+		func(err error) resilience.Decision { return resilience.Decision{Retry: errors.Is(err, errDown)} },
+		resilience.WithClock(clock),
+	)
+	require.NoError(t, err)
+	opts := tripevents.Options{Retry: retry, Budget: 2 * time.Second, AttemptTimeout: 600 * time.Millisecond}
+	return tripevents.New(b, "trip.events.v1", m, opts), b, m, clock
 }
 
 func TestTripCompleted_FormsTheMessage(t *testing.T) {
@@ -90,13 +109,44 @@ func TestTripCompleted_EveryEventHasItsOwnID(t *testing.T) {
 
 func TestTripCompleted_BrokerErrorIsReturnedAndCounted(t *testing.T) {
 	p, b, m := newPublisher(t)
-	errDown := errors.New("broker down")
-	b.EXPECT().Publish(gomock.Any(), gomock.Any()).Return(errDown)
+	b.EXPECT().Publish(gomock.Any(), gomock.Any()).Return(errDown).Times(3)
 	m.EXPECT().EventPublished(gomock.Any(), "trip.completed", "error")
 
 	err := p.TripCompleted(context.Background(), completedTrip())
 
 	require.ErrorIs(t, err, errDown)
+}
+
+func TestTripCompleted_RetriesWithBackoffAndSendsTheSameEvent(t *testing.T) {
+	p, b, m, clock := newPublisherWithClock(t)
+	var sent []kafka.Message
+	b.EXPECT().Publish(gomock.Any(), gomock.Any()).Times(3).DoAndReturn(func(ctx context.Context, msg kafka.Message) error {
+		_, hasDeadline := ctx.Deadline()
+		require.True(t, hasDeadline, "every attempt has its own timeout")
+		sent = append(sent, msg)
+		if len(sent) < 3 {
+			return errDown
+		}
+		return nil
+	})
+	m.EXPECT().EventPublished(gomock.Any(), "trip.completed", "ok").Times(1)
+
+	require.NoError(t, p.TripCompleted(context.Background(), completedTrip()))
+
+	require.Equal(t, []time.Duration{50 * time.Millisecond, 100 * time.Millisecond}, clock.Sleeps())
+	require.Equal(t, sent[0].Value, sent[1].Value, "a repeat is the same event, not a new one")
+	require.Equal(t, sent[0].Value, sent[2].Value)
+	require.Equal(t, header(t, sent[0], "event_id"), header(t, sent[2], "event_id"))
+}
+
+func TestTripCompleted_DoesNotRetryAnErrorThatWillRepeat(t *testing.T) {
+	p, b, m, clock := newPublisherWithClock(t)
+	tooLarge := errors.New("message too large")
+	b.EXPECT().Publish(gomock.Any(), gomock.Any()).Return(tooLarge).Times(1)
+	m.EXPECT().EventPublished(gomock.Any(), "trip.completed", "error")
+
+	require.ErrorIs(t, p.TripCompleted(context.Background(), completedTrip()), tooLarge)
+	require.Empty(t, clock.Sleeps())
 }
 
 func TestTripCompleted_SurvivesCancelledRequest(t *testing.T) {

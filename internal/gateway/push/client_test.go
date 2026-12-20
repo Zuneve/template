@@ -249,3 +249,62 @@ func TestRequestPosition_TransportFailureMarksTheSpan(t *testing.T) {
 	require.Len(t, ended, 1)
 	require.Equal(t, codes.Error, ended[0].Status().Code)
 }
+
+func TestParseRetryAfter(t *testing.T) {
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	tests := map[string]time.Duration{
+		"":                                0,
+		"3":                               3 * time.Second,
+		"0":                               0,
+		"-5":                              0,
+		"soon":                            0,
+		"Sat, 19 Dec 2026 12:00:07 GMT":   7 * time.Second,
+		"Sat, 19 Dec 2026 11:00:00 GMT":   0,
+		"Sat, 19 Dec 2026 12:00:07 +0000": 0, // not an HTTP date
+	}
+	for header, want := range tests {
+		require.Equal(t, want, parseRetryAfter(header, now), "Retry-After: %q", header)
+	}
+}
+
+func TestRequestPosition_429CarriesRetryAfter(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "2")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	t.Cleanup(srv.Close)
+
+	err := newClient(t, srv.URL, time.Second).RequestPosition(t.Context(), driverID, tripID)
+
+	var statusErr *StatusError
+	require.ErrorAs(t, err, &statusErr)
+	require.Equal(t, 2*time.Second, statusErr.RetryAfter)
+}
+
+func TestRetryable(t *testing.T) {
+	tests := []struct {
+		name      string
+		err       error
+		wantRetry bool
+		wantAfter time.Duration
+	}{
+		{"503", &StatusError{StatusCode: 503}, true, 0},
+		{"500", &StatusError{StatusCode: 500}, true, 0},
+		{"429 with Retry-After", &StatusError{StatusCode: 429, RetryAfter: 3 * time.Second}, true, 3 * time.Second},
+		{"429 without it", &StatusError{StatusCode: 429}, true, 0},
+		{"400", &StatusError{StatusCode: 400}, false, 0},
+		{"404", &StatusError{StatusCode: 404}, false, 0},
+		{"422", &StatusError{StatusCode: 422}, false, 0},
+		{"timeout", errors.Join(ErrTransport, context.DeadlineExceeded), true, 0},
+		{"refused connection", errors.Join(ErrTransport, errors.New("connection refused")), true, 0},
+		{"caller left", errors.Join(ErrTransport, context.Canceled), false, 0},
+		{"something else", errors.New("encode push request"), false, 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			retry, after := Retryable(tc.err)
+			require.Equal(t, tc.wantRetry, retry)
+			require.Equal(t, tc.wantAfter, after)
+		})
+	}
+}

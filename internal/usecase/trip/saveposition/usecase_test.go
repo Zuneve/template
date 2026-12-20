@@ -25,6 +25,7 @@ type fixture struct {
 	tx        *MocktxManager
 	metrics   *MockpositionMetrics
 	queue     *MockpositionQueue
+	cache     *MocktripCache
 	usecase   *saveposition.Usecase
 }
 
@@ -36,6 +37,7 @@ func newFixture(t *testing.T) *fixture {
 		trips:     NewMocktripRepository(ctrl),
 		positions: NewMockpositionRepository(ctrl),
 		tx:        NewMocktxManager(ctrl),
+		cache:     NewMocktripCache(ctrl),
 		metrics:   NewMockpositionMetrics(ctrl),
 		queue:     NewMockpositionQueue(ctrl),
 	}
@@ -43,7 +45,7 @@ func newFixture(t *testing.T) *fixture {
 		DoAndReturn(func(ctx context.Context, fn func(context.Context) error) error {
 			return fn(ctx)
 		}).AnyTimes()
-	f.usecase = saveposition.New(f.trips, f.positions, f.tx, f.metrics, f.queue)
+	f.usecase = saveposition.New(f.trips, f.positions, f.tx, f.metrics, f.queue, f.cache)
 	return f
 }
 
@@ -69,6 +71,7 @@ func TestExecute_SavesPositionAndTouchesTrip(t *testing.T) {
 			Return(domain.Position{ID: 42, TripID: tripID, Point: in.Point, RecordedAt: in.RecordedAt}, nil),
 		f.positions.EXPECT().TouchLastPosition(gomock.Any(), tripID, in.RecordedAt).Return(nil),
 		f.queue.EXPECT().Cancel(tripID),
+		f.cache.EXPECT().Invalidate(gomock.Any(), tripID),
 		f.metrics.EXPECT().PositionSaved(gomock.Any()),
 	)
 

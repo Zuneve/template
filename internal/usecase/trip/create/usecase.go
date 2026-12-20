@@ -37,6 +37,7 @@ type Usecase struct {
 	idempotency idempotencyRepository
 	tx          txManager
 	metrics     tripMetrics
+	cache       tripCache
 	logger      *slog.Logger
 }
 
@@ -46,6 +47,7 @@ func New(
 	idempotency idempotencyRepository,
 	tx txManager,
 	metrics tripMetrics,
+	cache tripCache,
 	logger *slog.Logger,
 ) *Usecase {
 	return &Usecase{
@@ -54,6 +56,7 @@ func New(
 		idempotency: idempotency,
 		tx:          tx,
 		metrics:     metrics,
+		cache:       cache,
 		logger:      logger,
 	}
 }
@@ -158,6 +161,7 @@ func (u *Usecase) save(ctx context.Context, trip domain.Trip) error {
 
 // created reports a trip that was really created, not replayed.
 func (u *Usecase) created(ctx context.Context, trip domain.Trip) {
+	u.cache.Invalidate(ctx, trip.ID)
 	u.metrics.TripCreated(ctx)
 	u.logger.InfoContext(ctx, "trip created", slog.String("trip_id", trip.ID.String()))
 }

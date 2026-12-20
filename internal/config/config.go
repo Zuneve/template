@@ -44,12 +44,49 @@ const (
 	PushTransportHTTP = "http"
 )
 
+// RetryConfig is a retry policy with exponential backoff: the pause before
+// retry n is BackoffInitial * BackoffMultiplier^n, capped at BackoffMax, with
+// a random spread of ±BackoffJitter.
+type RetryConfig struct {
+	MaxAttempts       int
+	BackoffInitial    time.Duration
+	BackoffMax        time.Duration
+	BackoffMultiplier float64
+	BackoffJitter     float64
+}
+
+// BreakerConfig holds the circuit breaker thresholds of the Push Service client.
+type BreakerConfig struct {
+	// Failures is the number of failures in a row that opens the breaker.
+	Failures int
+	// OpenTimeout is how long it stays open before probing.
+	OpenTimeout time.Duration
+	// HalfOpenSuccesses is the number of probes, and of successes that close it.
+	HalfOpenSuccesses int
+}
+
 type PushConfig struct {
 	// Transport is PushTransportGRPC (default) or PushTransportHTTP.
-	Transport      string
-	URL            string
-	GRPCAddr       string
+	Transport string
+	URL       string
+	GRPCAddr  string
+	// RequestTimeout bounds one attempt of a call.
 	RequestTimeout time.Duration
+	// TaskBudget bounds a whole task: every attempt and every pause between
+	// them. A worker is never busy with one task for longer than this.
+	TaskBudget     time.Duration
+	Retry          RetryConfig
+	RateLimitRPS   float64
+	RateLimitBurst int
+	Breaker        BreakerConfig
+}
+
+// CacheConfig describes the in-memory trip cache.
+type CacheConfig struct {
+	Shards          int
+	TTL             time.Duration
+	MaxEntries      int
+	CleanupInterval time.Duration
 }
 
 // BrokerConfig describes the Kafka-compatible broker: where it is, which
@@ -60,6 +97,10 @@ type BrokerConfig struct {
 	CommandsTopic    string
 	CommandsDLQTopic string
 	ConsumerGroup    string
+	// EventsRetry is the retry policy of publishing to EventsTopic, and
+	// EventsPublishBudget bounds the whole publish with all its attempts.
+	EventsRetry         RetryConfig
+	EventsPublishBudget time.Duration
 }
 
 type Config struct {
@@ -69,6 +110,7 @@ type Config struct {
 	Positions       PositionsConfig
 	Push            PushConfig
 	Broker          BrokerConfig
+	Cache           CacheConfig
 	LogLevel        slog.Level
 	ShutdownTimeout time.Duration
 }
@@ -105,6 +147,21 @@ func Load() (Config, error) {
 			URL:            l.string("PUSH_HTTP_URL"),
 			GRPCAddr:       l.string("PUSH_GRPC_ADDR"),
 			RequestTimeout: l.duration("PUSH_REQUEST_TIMEOUT"),
+			TaskBudget:     l.optionalDuration("PUSH_TASK_BUDGET", 3*time.Second),
+			Retry: RetryConfig{
+				MaxAttempts:       l.int("PUSH_RETRY_MAX_ATTEMPTS"),
+				BackoffInitial:    l.duration("PUSH_BACKOFF_INITIAL"),
+				BackoffMax:        l.duration("PUSH_BACKOFF_MAX"),
+				BackoffMultiplier: l.float("PUSH_BACKOFF_MULTIPLIER"),
+				BackoffJitter:     l.float("PUSH_BACKOFF_JITTER"),
+			},
+			RateLimitRPS:   l.float("PUSH_RATE_LIMIT_RPS"),
+			RateLimitBurst: l.int("PUSH_RATE_LIMIT_BURST"),
+			Breaker: BreakerConfig{
+				Failures:          l.optionalInt("PUSH_BREAKER_FAILURES", 5),
+				OpenTimeout:       l.optionalDuration("PUSH_BREAKER_OPEN_TIMEOUT", 10*time.Second),
+				HalfOpenSuccesses: l.optionalInt("PUSH_BREAKER_HALF_OPEN_SUCCESSES", 2),
+			},
 		},
 		Broker: BrokerConfig{
 			Brokers:          l.list("BROKER_BROKERS"),
@@ -112,6 +169,20 @@ func Load() (Config, error) {
 			CommandsTopic:    l.string("TRIP_COMMANDS_TOPIC"),
 			CommandsDLQTopic: l.string("TRIP_COMMANDS_DLQ_TOPIC"),
 			ConsumerGroup:    l.string("CONSUMER_GROUP"),
+			EventsRetry: RetryConfig{
+				MaxAttempts:       l.optionalInt("EVENTS_RETRY_MAX_ATTEMPTS", 3),
+				BackoffInitial:    l.optionalDuration("EVENTS_BACKOFF_INITIAL", 50*time.Millisecond),
+				BackoffMax:        l.optionalDuration("EVENTS_BACKOFF_MAX", 500*time.Millisecond),
+				BackoffMultiplier: l.optionalFloat("EVENTS_BACKOFF_MULTIPLIER", 2),
+				BackoffJitter:     l.optionalFloat("EVENTS_BACKOFF_JITTER", 0.2),
+			},
+			EventsPublishBudget: l.optionalDuration("EVENTS_PUBLISH_BUDGET", 2*time.Second),
+		},
+		Cache: CacheConfig{
+			Shards:          l.int("CACHE_SHARDS"),
+			TTL:             l.duration("CACHE_TTL"),
+			MaxEntries:      l.int("CACHE_MAX_ENTRIES"),
+			CleanupInterval: l.optionalDuration("CACHE_CLEANUP_INTERVAL", 10*time.Second),
 		},
 		LogLevel:        l.logLevel("LOG_LEVEL"),
 		ShutdownTimeout: l.duration("SHUTDOWN_TIMEOUT"),
@@ -154,6 +225,7 @@ func Load() (Config, error) {
 	if cfg.Push.RequestTimeout <= 0 {
 		l.fail(fmt.Errorf("PUSH_REQUEST_TIMEOUT must be positive"))
 	}
+	validateResilience(l, cfg)
 	if cfg.ShutdownTimeout <= 0 {
 		l.fail(fmt.Errorf("SHUTDOWN_TIMEOUT must be positive"))
 	}
@@ -162,6 +234,66 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("load config: %w", err)
 	}
 	return cfg, nil
+}
+
+// validateResilience checks the settings of retries, the rate limiter, the
+// circuit breaker and the cache.
+func validateResilience(l *loader, cfg Config) {
+	if cfg.Push.TaskBudget < cfg.Push.RequestTimeout {
+		l.fail(fmt.Errorf("PUSH_TASK_BUDGET (%s) must not be below PUSH_REQUEST_TIMEOUT (%s)", cfg.Push.TaskBudget, cfg.Push.RequestTimeout))
+	}
+	checkRetry(l, "PUSH", cfg.Push.Retry)
+	if cfg.Push.RateLimitRPS <= 0 {
+		l.fail(fmt.Errorf("PUSH_RATE_LIMIT_RPS must be positive"))
+	}
+	if cfg.Push.RateLimitBurst < 1 {
+		l.fail(fmt.Errorf("PUSH_RATE_LIMIT_BURST must be at least 1"))
+	}
+	if cfg.Push.Breaker.Failures < 1 {
+		l.fail(fmt.Errorf("PUSH_BREAKER_FAILURES must be at least 1"))
+	}
+	if cfg.Push.Breaker.OpenTimeout <= 0 {
+		l.fail(fmt.Errorf("PUSH_BREAKER_OPEN_TIMEOUT must be positive"))
+	}
+	if cfg.Push.Breaker.HalfOpenSuccesses < 1 {
+		l.fail(fmt.Errorf("PUSH_BREAKER_HALF_OPEN_SUCCESSES must be at least 1"))
+	}
+	checkRetry(l, "EVENTS", cfg.Broker.EventsRetry)
+	if cfg.Broker.EventsPublishBudget <= 0 {
+		l.fail(fmt.Errorf("EVENTS_PUBLISH_BUDGET must be positive"))
+	}
+	if cfg.Cache.Shards < 1 {
+		l.fail(fmt.Errorf("CACHE_SHARDS must be at least 1"))
+	}
+	if cfg.Cache.TTL <= 0 {
+		l.fail(fmt.Errorf("CACHE_TTL must be positive"))
+	}
+	if cfg.Cache.MaxEntries < cfg.Cache.Shards {
+		l.fail(fmt.Errorf("CACHE_MAX_ENTRIES must be at least CACHE_SHARDS: every shard holds at least one entry"))
+	}
+	if cfg.Cache.CleanupInterval <= 0 {
+		l.fail(fmt.Errorf("CACHE_CLEANUP_INTERVAL must be positive"))
+	}
+}
+
+// checkRetry reports a retry policy that cannot work; prefix is the start of
+// the variable names, PUSH or EVENTS.
+func checkRetry(l *loader, prefix string, r RetryConfig) {
+	if r.MaxAttempts < 1 {
+		l.fail(fmt.Errorf("%s_RETRY_MAX_ATTEMPTS must be at least 1", prefix))
+	}
+	if r.BackoffInitial <= 0 {
+		l.fail(fmt.Errorf("%s_BACKOFF_INITIAL must be positive", prefix))
+	}
+	if r.BackoffMax < r.BackoffInitial {
+		l.fail(fmt.Errorf("%s_BACKOFF_MAX must not be below %s_BACKOFF_INITIAL", prefix, prefix))
+	}
+	if r.BackoffMultiplier < 1 {
+		l.fail(fmt.Errorf("%s_BACKOFF_MULTIPLIER must be at least 1", prefix))
+	}
+	if r.BackoffJitter < 0 || r.BackoffJitter > 1 {
+		l.fail(fmt.Errorf("%s_BACKOFF_JITTER must be between 0 and 1", prefix))
+	}
 }
 
 type loader struct {
@@ -228,6 +360,42 @@ func (l *loader) int(key string) int {
 		return 0
 	}
 	return n
+}
+
+// optionalDuration, optionalInt and optionalFloat read variables that may be
+// absent: they have a default. A value that is present must still be valid.
+func (l *loader) optionalDuration(key string, def time.Duration) time.Duration {
+	if os.Getenv(key) == "" {
+		return def
+	}
+	return l.duration(key)
+}
+
+func (l *loader) optionalInt(key string, def int) int {
+	if os.Getenv(key) == "" {
+		return def
+	}
+	return l.int(key)
+}
+
+func (l *loader) optionalFloat(key string, def float64) float64 {
+	if os.Getenv(key) == "" {
+		return def
+	}
+	return l.float(key)
+}
+
+func (l *loader) float(key string) float64 {
+	v := l.string(key)
+	if v == "" {
+		return 0
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil {
+		l.fail(fmt.Errorf("%s: invalid number %q: %w", key, v, err))
+		return 0
+	}
+	return f
 }
 
 func (l *loader) int32(key string) int32 {

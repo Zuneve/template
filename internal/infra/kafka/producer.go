@@ -20,7 +20,7 @@ const (
 	// default is a full second, which would be added to every publish.
 	batchTimeout = 5 * time.Millisecond
 	writeTimeout = 10 * time.Second
-	maxAttempts  = 3
+	maxAttempts  = 1
 
 	traceparentHeader = "traceparent"
 )

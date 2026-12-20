@@ -17,6 +17,7 @@ type Usecase struct {
 	tx      txManager
 	metrics tripMetrics
 	events  eventPublisher
+	cache   tripCache
 	logger  *slog.Logger
 }
 
@@ -26,6 +27,7 @@ func New(
 	tx txManager,
 	metrics tripMetrics,
 	events eventPublisher,
+	cache tripCache,
 	logger *slog.Logger,
 ) *Usecase {
 	return &Usecase{
@@ -34,6 +36,7 @@ func New(
 		tx:      tx,
 		metrics: metrics,
 		events:  events,
+		cache:   cache,
 		logger:  logger,
 	}
 }
@@ -71,6 +74,7 @@ func (u *Usecase) Execute(ctx context.Context, id uuid.UUID) (domain.Trip, error
 		return domain.Trip{}, err
 	}
 
+	u.cache.Invalidate(ctx, trip.ID)
 	u.metrics.TripCompleted(ctx)
 	u.logger.InfoContext(ctx, "trip completed", slog.String("trip_id", trip.ID.String()))
 

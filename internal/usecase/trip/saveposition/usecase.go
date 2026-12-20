@@ -21,6 +21,7 @@ type Usecase struct {
 	tx        txManager
 	metrics   positionMetrics
 	queue     positionQueue
+	cache     tripCache
 }
 
 func New(
@@ -29,8 +30,9 @@ func New(
 	tx txManager,
 	metrics positionMetrics,
 	queue positionQueue,
+	cache tripCache,
 ) *Usecase {
-	return &Usecase{trips: trips, positions: positions, tx: tx, metrics: metrics, queue: queue}
+	return &Usecase{trips: trips, positions: positions, tx: tx, metrics: metrics, queue: queue, cache: cache}
 }
 
 // Execute stores the point and moves the trip's last_position_at in one
@@ -66,6 +68,7 @@ func (u *Usecase) Execute(ctx context.Context, in Input) (domain.Position, error
 	// Only after the commit: a rolled-back point must not cancel a push the
 	// trip still needs.
 	u.queue.Cancel(in.TripID)
+	u.cache.Invalidate(ctx, in.TripID)
 	u.metrics.PositionSaved(ctx)
 	return saved, nil
 }

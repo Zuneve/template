@@ -293,3 +293,43 @@ func TestMetrics_ConsumerLagError_DoesNotBreakTheExport(t *testing.T) {
 		require.Empty(t, lag.Data.(metricdata.Gauge[int64]).DataPoints, "no point instead of a fake zero")
 	}
 }
+
+func sumByLabel(t *testing.T, m metricdata.Metrics, label string) map[string]int64 {
+	t.Helper()
+
+	sum, ok := m.Data.(metricdata.Sum[int64])
+	require.True(t, ok, "%s is a counter", m.Name)
+	out := map[string]int64{}
+	for _, dp := range sum.DataPoints {
+		out[attrs(dp.Attributes)[label]] += dp.Value
+	}
+	return out
+}
+
+func TestMetrics_Resilience(t *testing.T) {
+	m, reader := newMetrics(t)
+	ctx := context.Background()
+
+	m.PushRetry(ctx)
+	m.PushRetry(ctx)
+	m.EventRetry(ctx)
+	m.RateLimitDecision(ctx, "allowed")
+	m.RateLimitDecision(ctx, "rejected")
+	m.BreakerTransition(ctx, "closed", "open")
+	m.CacheRequest(ctx, "hit")
+	m.CacheRequest(ctx, "hit")
+	m.CacheRequest(ctx, "miss")
+	m.CacheEviction(ctx, "capacity")
+	require.NoError(t, m.ObserveCacheSize(func() int64 { return 7 }))
+
+	got := collect(t, reader)
+	require.Equal(t, map[string]int64{"push": 2, "events": 1}, sumByLabel(t, got["tripgo.retries"], "target"))
+	require.Equal(t, map[string]int64{"allowed": 1, "rejected": 1}, sumByLabel(t, got["tripgo.ratelimit.decisions"], "result"))
+	require.Equal(t, map[string]int64{"open": 1}, sumByLabel(t, got["tripgo.breaker.transitions"], "to"))
+	require.Equal(t, map[string]int64{"hit": 2, "miss": 1}, sumByLabel(t, got["tripgo.cache.requests"], "result"))
+	require.Equal(t, map[string]int64{"capacity": 1}, sumByLabel(t, got["tripgo.cache.evictions"], "reason"))
+
+	gauge, ok := got["tripgo.cache.size"].Data.(metricdata.Gauge[int64])
+	require.True(t, ok)
+	require.Equal(t, int64(7), gauge.DataPoints[0].Value)
+}

@@ -8,14 +8,17 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Zuneve/template/internal/config"
 	"github.com/Zuneve/template/internal/consumer/tripcommands"
+	domain "github.com/Zuneve/template/internal/domain/trip"
 	"github.com/Zuneve/template/internal/gateway/push"
 	"github.com/Zuneve/template/internal/gateway/pushgrpc"
+	"github.com/Zuneve/template/internal/gateway/pushresilient"
 	grpcserver "github.com/Zuneve/template/internal/grpc/server"
 	creategrpc "github.com/Zuneve/template/internal/grpc/trip/create"
 	finishgrpc "github.com/Zuneve/template/internal/grpc/trip/finish"
@@ -29,14 +32,17 @@ import (
 	gethandler "github.com/Zuneve/template/internal/http/trip/get"
 	listpositionshandler "github.com/Zuneve/template/internal/http/trip/listpositions"
 	savepositionhandler "github.com/Zuneve/template/internal/http/trip/saveposition"
+	"github.com/Zuneve/template/internal/infra/cache"
 	"github.com/Zuneve/template/internal/infra/kafka"
 	"github.com/Zuneve/template/internal/infra/postgres"
 	"github.com/Zuneve/template/internal/infra/postgres/transaction"
+	"github.com/Zuneve/template/internal/infra/resilience"
 	"github.com/Zuneve/template/internal/infra/telemetry"
 	"github.com/Zuneve/template/internal/producer/tripevents"
 	commandrepo "github.com/Zuneve/template/internal/repository/command"
 	idempotencyrepo "github.com/Zuneve/template/internal/repository/idempotency"
 	triprepo "github.com/Zuneve/template/internal/repository/trip"
+	tripcacherepo "github.com/Zuneve/template/internal/repository/tripcache"
 	createusecase "github.com/Zuneve/template/internal/usecase/trip/create"
 	createfromcommandusecase "github.com/Zuneve/template/internal/usecase/trip/createfromcommand"
 	finishusecase "github.com/Zuneve/template/internal/usecase/trip/finish"
@@ -63,6 +69,8 @@ type Container struct {
 	scanner *workerpositions.Scanner
 	workers *workerpositions.Pool
 	started bool
+
+	tripCache *cache.Cache[domain.Trip]
 
 	producer *kafka.Producer
 	lag      *kafka.LagReader
@@ -103,7 +111,22 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger, tel *telem
 	producer := kafka.NewProducer(cfg.Broker.Brokers, metrics, tel.TracerProvider(), tel.Propagator())
 	lagReader := kafka.NewLagReader(cfg.Broker.Brokers, cfg.Broker.CommandsTopic, cfg.Broker.ConsumerGroup)
 
+	tripCache, err := cache.New[domain.Trip](cache.Config{
+		Shards:          cfg.Cache.Shards,
+		TTL:             cfg.Cache.TTL,
+		MaxEntries:      cfg.Cache.MaxEntries,
+		CleanupInterval: cfg.Cache.CleanupInterval,
+		Observer:        cacheObserver{metrics},
+	})
+	if err != nil {
+		_ = producer.Close()
+		pushClient.Close()
+		pool.Close()
+		return nil, fmt.Errorf("create trip cache: %w", err)
+	}
+
 	closeResources := func() {
+		tripCache.Close()
 		_ = producer.Close()
 		lagReader.Close()
 		pushClient.Close()
@@ -115,6 +138,11 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger, tel *telem
 		return nil, fmt.Errorf("observe consumer lag: %w", err)
 	}
 
+	if err := metrics.ObserveCacheSize(func() int64 { return int64(tripCache.Len()) }); err != nil {
+		closeResources()
+		return nil, fmt.Errorf("observe cache size: %w", err)
+	}
+
 	if err := metrics.ObserveActiveTrips(trips.CountActive); err != nil {
 		closeResources()
 		return nil, fmt.Errorf("observe active trips: %w", err)
@@ -122,11 +150,13 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger, tel *telem
 
 	queue := workerpositions.NewQueue(cfg.Positions.QueueSize)
 	workers := workerpositions.NewPool(workerpositions.PoolParams{
-		Queue:          queue,
-		Pusher:         pushClient,
-		Metrics:        metrics,
-		Workers:        cfg.Positions.Workers,
-		RequestTimeout: cfg.Push.RequestTimeout,
+		Queue:   queue,
+		Pusher:  pushClient,
+		Metrics: metrics,
+		Workers: cfg.Positions.Workers,
+		// One attempt is bounded by PUSH_REQUEST_TIMEOUT inside the client; the
+		// worker is bounded by the budget of the whole task.
+		RequestTimeout: cfg.Push.TaskBudget,
 		Logger:         logger,
 		Tracer:         tel.TracerProvider().Tracer(workerTracerName),
 	})
@@ -145,12 +175,24 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger, tel *telem
 		return nil, fmt.Errorf("observe position requests: %w", err)
 	}
 
-	create := createusecase.New(trips, trips, idempotency, txManager, metrics, logger)
-	get := getusecase.New(trips)
-	events := tripevents.New(producer, cfg.Broker.EventsTopic, metrics)
-	finish := finishusecase.New(trips, trips, txManager, metrics, events, logger)
+	cachedTrips := tripcacherepo.New(trips, tripCache)
+
+	eventsRetry, err := newEventsRetrier(cfg.Broker, metrics)
+	if err != nil {
+		closeResources()
+		return nil, fmt.Errorf("create events retrier: %w", err)
+	}
+	events := tripevents.New(producer, cfg.Broker.EventsTopic, metrics, tripevents.Options{
+		Retry:          eventsRetry,
+		Budget:         cfg.Broker.EventsPublishBudget,
+		AttemptTimeout: cfg.Broker.EventsPublishBudget / time.Duration(cfg.Broker.EventsRetry.MaxAttempts),
+	})
+
+	create := createusecase.New(trips, trips, idempotency, txManager, metrics, cachedTrips, logger)
+	get := getusecase.New(cachedTrips)
+	finish := finishusecase.New(trips, trips, txManager, metrics, events, cachedTrips, logger)
 	createFromCommand := createfromcommandusecase.New(
-		trips, trips, commandrepo.New(pool), txManager, metrics, logger,
+		trips, trips, commandrepo.New(pool), txManager, metrics, cachedTrips, logger,
 	)
 	commands := tripcommands.New(createFromCommand, producer, cfg.Broker.CommandsDLQTopic, metrics, logger)
 	consumer := kafka.NewConsumer(kafka.ConsumerConfig{
@@ -159,7 +201,7 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger, tel *telem
 		GroupID:     cfg.Broker.ConsumerGroup,
 		Concurrency: commandsConcurrency,
 	}, commands.Process, commands.DeadLetter, logger, tel.TracerProvider(), tel.Propagator())
-	savePosition := savepositionusecase.New(trips, trips, txManager, metrics, queue)
+	savePosition := savepositionusecase.New(trips, trips, txManager, metrics, queue, cachedTrips)
 	listPositions := listpositionsusecase.New(trips, trips)
 
 	router := server.NewRouter(
@@ -194,6 +236,7 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger, tel *telem
 
 	return &Container{
 		pool:       pool,
+		tripCache:  tripCache,
 		pushClient: pushClient,
 		router:     router,
 		grpc:       grpcServer,
@@ -209,10 +252,71 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger, tel *telem
 // newPushGateway picks the Push Service client by PUSH_TRANSPORT. This is the
 // only place that knows there are two of them.
 func newPushGateway(cfg config.PushConfig, metrics *telemetry.Metrics, tel *telemetry.Provider) (pushGateway, error) {
+	var (
+		client    pushGateway
+		retryable func(error) (bool, time.Duration)
+		err       error
+	)
 	if cfg.Transport == config.PushTransportHTTP {
-		return push.New(cfg.URL, cfg.RequestTimeout, tel.TracerProvider(), tel.Propagator())
+		client, err = push.New(cfg.URL, cfg.RequestTimeout, tel.TracerProvider(), tel.Propagator())
+		retryable = push.Retryable
+	} else {
+		client, err = pushgrpc.New(cfg.GRPCAddr, cfg.RequestTimeout, metrics, tel.TracerProvider(), tel.Propagator())
+		retryable = func(err error) (bool, time.Duration) { return pushgrpc.Retryable(err), 0 }
 	}
-	return pushgrpc.New(cfg.GRPCAddr, cfg.RequestTimeout, metrics, tel.TracerProvider(), tel.Propagator())
+	if err != nil {
+		return nil, err
+	}
+
+	gateway, err := pushresilient.New(pushresilient.Params{
+		Next:      client,
+		Retryable: retryable,
+		Backoff:   backoffOf(cfg.Retry),
+		RPS:       cfg.RateLimitRPS,
+		Burst:     cfg.RateLimitBurst,
+		Breaker: &resilience.BreakerConfig{
+			FailureThreshold:  cfg.Breaker.Failures,
+			OpenTimeout:       cfg.Breaker.OpenTimeout,
+			HalfOpenSuccesses: cfg.Breaker.HalfOpenSuccesses,
+		},
+		Metrics: metrics,
+	})
+	if err != nil {
+		client.Close()
+		return nil, err
+	}
+	return gateway, nil
+}
+
+func backoffOf(r config.RetryConfig) resilience.BackoffConfig {
+	return resilience.BackoffConfig{
+		MaxAttempts: r.MaxAttempts,
+		Initial:     r.BackoffInitial,
+		Max:         r.BackoffMax,
+		Multiplier:  r.BackoffMultiplier,
+		Jitter:      r.BackoffJitter,
+	}
+}
+
+// newEventsRetrier is the retry policy of publishing events to the broker.
+func newEventsRetrier(cfg config.BrokerConfig, metrics *telemetry.Metrics) (*resilience.Retrier, error) {
+	return resilience.NewRetrier(backoffOf(cfg.EventsRetry),
+		func(err error) resilience.Decision {
+			return resilience.Decision{Retry: kafka.Retryable(err)}
+		},
+		resilience.WithOnRetry(func(ctx context.Context, _ int, _ time.Duration, _ error) { metrics.EventRetry(ctx) }),
+	)
+}
+
+// cacheObserver feeds the cache events into the metrics.
+type cacheObserver struct{ metrics *telemetry.Metrics }
+
+func (o cacheObserver) Request(ctx context.Context, result string) {
+	o.metrics.CacheRequest(ctx, result)
+}
+
+func (o cacheObserver) Eviction(ctx context.Context, reason string) {
+	o.metrics.CacheEviction(ctx, reason)
 }
 
 const workerTracerName = "github.com/Zuneve/template/internal/worker/positions"
@@ -277,6 +381,7 @@ func (c *Container) StopBackground(ctx context.Context) error {
 // database pool. Call it last, after
 // StopBackground: workers still use both.
 func (c *Container) Close() {
+	c.tripCache.Close()
 	_ = c.producer.Close()
 	c.lag.Close()
 	c.pushClient.Close()

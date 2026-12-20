@@ -36,6 +36,7 @@ type Usecase struct {
 	commands commandRepository
 	tx       txManager
 	metrics  tripMetrics
+	cache    tripCache
 	logger   *slog.Logger
 }
 
@@ -45,6 +46,7 @@ func New(
 	commands commandRepository,
 	tx txManager,
 	metrics tripMetrics,
+	cache tripCache,
 	logger *slog.Logger,
 ) *Usecase {
 	return &Usecase{
@@ -53,6 +55,7 @@ func New(
 		commands: commands,
 		tx:       tx,
 		metrics:  metrics,
+		cache:    cache,
 		logger:   logger,
 	}
 }
@@ -103,6 +106,7 @@ func (u *Usecase) Execute(ctx context.Context, in Input) (Output, error) {
 		return Output{Duplicate: true}, nil
 	}
 
+	u.cache.Invalidate(ctx, trip.ID)
 	u.metrics.TripCreated(ctx)
 	u.logger.InfoContext(ctx, "trip created from command",
 		slog.String("trip_id", trip.ID.String()),

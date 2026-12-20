@@ -29,6 +29,7 @@ type fixture struct {
 	commands *MockcommandRepository
 	tx       *MocktxManager
 	metrics  *MocktripMetrics
+	cache    *MocktripCache
 	usecase  *createfromcommand.Usecase
 	rolled   bool
 }
@@ -42,6 +43,7 @@ func newFixture(t *testing.T) *fixture {
 		history:  NewMockhistoryRepository(ctrl),
 		commands: NewMockcommandRepository(ctrl),
 		tx:       NewMocktxManager(ctrl),
+		cache:    NewMocktripCache(ctrl),
 		metrics:  NewMocktripMetrics(ctrl),
 	}
 	// Like the real manager: an error from fn means the transaction is rolled back.
@@ -51,7 +53,7 @@ func newFixture(t *testing.T) *fixture {
 			f.rolled = err != nil
 			return err
 		}).AnyTimes()
-	f.usecase = createfromcommand.New(f.trips, f.history, f.commands, f.tx, f.metrics,
+	f.usecase = createfromcommand.New(f.trips, f.history, f.commands, f.tx, f.metrics, f.cache,
 		slog.New(slog.NewTextHandler(io.Discard, nil)))
 	return f
 }
@@ -92,6 +94,7 @@ func TestExecute_CreatesTripInOneTransaction(t *testing.T) {
 			return nil
 		})
 	f.metrics.EXPECT().TripCreated(gomock.Any())
+	f.cache.EXPECT().Invalidate(gomock.Any(), gomock.Any())
 
 	out, err := f.usecase.Execute(context.Background(), validInput())
 

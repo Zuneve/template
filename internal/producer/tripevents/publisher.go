@@ -19,11 +19,6 @@ const (
 	EventTripCompleted = "trip.completed"
 
 	contentTypeJSON = "application/json"
-
-	// publishTimeout bounds one publish. A finished trip answers its HTTP
-	// client only after this call, so with the broker down the client waits
-	// at most this long.
-	publishTimeout = 2 * time.Second
 )
 
 // TripCompletedEvent is the body of trip.events.v1.
@@ -39,27 +34,47 @@ type TripCompletedEvent struct {
 	OccurredAt time.Time `json:"occurred_at"`
 }
 
+// Options are the retry settings of a Publisher.
+type Options struct {
+	// Retry repeats a publish after a retryable failure, with backoff.
+	Retry retrier
+	// Budget bounds the whole publish, all attempts and pauses included. A
+	// finished trip answers its HTTP client only after this call, so with the
+	// broker down the client waits at most this long.
+	Budget time.Duration
+	// AttemptTimeout bounds one attempt, so that a stuck attempt leaves room
+	// for the next ones inside the budget.
+	AttemptTimeout time.Duration
+}
+
 type Publisher struct {
 	broker  broker
 	topic   string
 	metrics eventMetrics
+	opts    Options
 	now     func() time.Time
 }
 
-func New(broker broker, topic string, metrics eventMetrics) *Publisher {
-	return &Publisher{broker: broker, topic: topic, metrics: metrics, now: time.Now}
+func New(broker broker, topic string, metrics eventMetrics, opts Options) *Publisher {
+	return &Publisher{broker: broker, topic: topic, metrics: metrics, opts: opts, now: time.Now}
 }
 
 // TripCompleted publishes the completion of trip. The key is the trip id and
 // the event id is a fresh UUID, the same in the header and in the body. The
 // result is counted in tripgo.events.published; an error means the event is
-// lost, there is no retry.
+// lost: it was not accepted by the broker within the budget.
+//
+// A failed attempt is repeated with exponential backoff, but only if it is
+// worth it (the broker is unreachable, timeouts, temporary broker errors). The
+// event, and its event_id, are made once and sent as they are on every
+// attempt: if the broker did accept an attempt whose answer got lost, the
+// repeat is a duplicate with the same event_id, which a consumer can drop.
 //
 // The publish does not follow the cancellation of ctx: the trip is already
 // completed, and a client that hangs up must not lose its event. The values
 // of ctx (the trace) are kept.
 func (p *Publisher) TripCompleted(ctx context.Context, trip domain.Trip) error {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), publishTimeout)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), p.opts.Budget)
 	defer cancel()
 
 	err := p.publish(ctx, trip)
@@ -92,7 +107,7 @@ func (p *Publisher) publish(ctx context.Context, trip domain.Trip) error {
 		return fmt.Errorf("encode trip completed event: %w", err)
 	}
 
-	return p.broker.Publish(ctx, kafka.Message{
+	msg := kafka.Message{
 		Topic: p.topic,
 		Key:   []byte(trip.ID.String()),
 		Value: body,
@@ -101,5 +116,10 @@ func (p *Publisher) publish(ctx context.Context, trip domain.Trip) error {
 			kafka.NewHeader("event_id", event.EventID.String()),
 			kafka.NewHeader("content-type", contentTypeJSON),
 		},
+	}
+	return p.opts.Retry.Do(ctx, func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, p.opts.AttemptTimeout)
+		defer cancel()
+		return p.broker.Publish(ctx, msg)
 	})
 }
